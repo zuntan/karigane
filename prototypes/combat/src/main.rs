@@ -3,6 +3,8 @@
 mod combat;
 mod controller;
 mod locomotion;
+mod monster;
+mod monster_view;
 mod presentation;
 mod smoke;
 
@@ -16,7 +18,7 @@ fn main() -> AppExit {
     app.insert_resource(ClearColor(Color::srgb(0.075, 0.095, 0.12)))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Karigane | Axe practice".into(),
+                title: "Karigane | Training hunt".into(),
                 resolution: (1280, 720).into(),
                 ..default()
             }),

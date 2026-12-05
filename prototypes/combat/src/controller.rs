@@ -11,8 +11,9 @@ use bevy::{
 };
 
 use crate::{
-    combat::{ActionRequest, Combat, FIXED_HZ},
+    combat::{ActionIntent, ActionRequest, Combat, FIXED_HZ, advance_encounter},
     locomotion::{Arena, CameraRig, HunterState, MoveIntent},
+    monster::Monster,
 };
 
 pub struct ControllerPlugin;
@@ -45,6 +46,7 @@ impl Plugin for ControllerPlugin {
         app.init_resource::<Arena>()
             .init_resource::<HunterState>()
             .init_resource::<Combat>()
+            .init_resource::<Monster>()
             .init_resource::<Controls>()
             .init_resource::<CameraRig>()
             .init_resource::<ShowHitboxes>()
@@ -130,23 +132,28 @@ pub fn simulate(
     mut hunter: ResMut<HunterState>,
     mut combat: ResMut<Combat>,
     mut rig: ResMut<CameraRig>,
+    mut monster: ResMut<Monster>,
 ) {
     if input.reset {
         *input = Controls::default();
         *hunter = HunterState::default();
         *combat = Combat::default();
+        *monster = Monster::default();
         *rig = CameraRig::default();
         return;
     }
     // Taking the request even when busy keeps it from starting a later action.
-    let request = input.request.take();
-    let turn = std::mem::take(&mut input.turn);
-    combat.advance(
+    let intent = ActionIntent {
+        movement: input.movement,
+        request: input.request.take(),
+        turn: std::mem::take(&mut input.turn),
+    };
+    advance_encounter(
         &mut hunter,
+        &mut combat,
+        &mut monster,
         &arena,
-        input.movement,
-        request,
-        turn,
+        intent,
         time.delta_secs(),
     );
 }
@@ -373,7 +380,36 @@ mod tests {
         assert!(combat.is_ready());
         assert_eq!(combat.hits, 0);
         assert_eq!(combat.last_swing, None);
-        assert!(!combat.flashing(0) && !combat.flashing(1));
+        let monster = test.state::<Monster>();
+        assert_eq!(monster.hp, crate::monster::MONSTER_HP);
+        assert_eq!(monster.position(), Monster::default().position());
+        assert!(
+            crate::monster::Part::CONTACT_ORDER
+                .into_iter()
+                .all(|part| !monster.flashing(part))
+        );
         assert_eq!(test.state::<Controls>().request, None);
+    }
+
+    #[test]
+    fn reset_restarts_an_encounter_after_defeat() {
+        let mut test = TestApp::new();
+        test.app.world_mut().resource_mut::<Combat>().hp = 0;
+        test.app
+            .world_mut()
+            .resource_mut::<Monster>()
+            .hurt(crate::monster::Part::Head, 60);
+        let before = test.state::<Monster>().position();
+        test.frame(5);
+        assert_eq!(test.state::<Monster>().position(), before);
+        test.key(KeyCode::KeyR, ButtonState::Pressed);
+        test.frame(1);
+        assert_eq!(test.state::<Combat>().hp, crate::combat::HUNTER_HP);
+        assert_eq!(test.state::<Monster>().hp, crate::monster::MONSTER_HP);
+        assert_eq!(
+            test.state::<Monster>().phase(1.0),
+            crate::monster::MonsterPhase::Waiting
+        );
+        assert_eq!(test.state::<HunterState>().position, START_POSITION);
     }
 }

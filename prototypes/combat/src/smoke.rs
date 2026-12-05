@@ -7,9 +7,10 @@ use bevy::{
 };
 
 use crate::{
-    combat::{ActionRequest, Combat, Phase, SwingResult},
+    combat::{ActionRequest, Combat, HUNTER_HP, Phase, SwingResult},
     controller::{self, ControllerStep, Controls, ShowHitboxes},
-    locomotion::{CameraRig, HunterState, MoveIntent},
+    locomotion::{CameraRig, MoveIntent},
+    monster::{MONSTER_HP, Monster, MonsterPhase},
 };
 
 pub struct SmokeTestPlugin;
@@ -35,39 +36,51 @@ impl Plugin for SmokeTestPlugin {
 struct SmokeTest {
     tick: u32,
     saw_miss: bool,
-    saw_dodge: bool,
+    dodged: bool,
+    saw_evade: bool,
+    saw_bite: bool,
     ready: bool,
     failed: bool,
     capture_started: bool,
 }
 
 impl SmokeTest {
-    fn drive(&self, input: &mut Controls, camera: &mut CameraRig) {
-        input.movement = MoveIntent {
-            direction: if (65..105).contains(&self.tick) {
-                Vec2::Y
-            } else {
-                Vec2::ZERO
-            },
-            running: true,
-        };
-        input.request = match self.tick {
-            0 | 132 => Some(ActionRequest::Attack),
-            105 => Some(ActionRequest::Dodge(Vec2::ZERO)),
-            _ => None,
-        };
-        if (109..122).contains(&self.tick) {
-            camera.adjust(-0.045, 0.006, 0.18);
+    fn drive(
+        &mut self,
+        input: &mut Controls,
+        camera: &mut CameraRig,
+        combat: &Combat,
+        monster: &Monster,
+    ) {
+        input.movement = MoveIntent::default();
+        input.request = None;
+        let phase = monster.phase(1.0);
+        if self.tick == 0 {
+            input.request = Some(ActionRequest::Attack);
+        } else if self.saw_miss && !self.dodged && phase == MonsterPhase::Tell && combat.is_ready()
+        {
+            self.dodged = true;
+            input.request = Some(ActionRequest::Dodge(Vec2::ZERO));
+            camera.adjust(-0.22, 0.13, 1.9);
+        } else if self.saw_bite && combat.is_ready() && combat.hits == 0 {
+            input.request = Some(ActionRequest::Attack);
         }
     }
 
-    fn check(&mut self, hunter: &HunterState, combat: &Combat) {
+    fn check(&mut self, combat: &Combat, monster: &Monster) {
         self.tick += 1;
         self.saw_miss |= combat.last_swing == Some(SwingResult::Miss) && combat.hits == 0;
-        let phase = combat.frame(0.5).phase;
-        self.saw_dodge |= phase == Phase::Dodge && hunter.position.z > hunter.previous_position.z;
-        self.ready = self.saw_miss && self.saw_dodge && combat.hits == 1 && phase == Phase::Swing;
-        self.failed = !self.ready && self.tick >= 180;
+        if self.dodged && monster.phase(0.5) == MonsterPhase::Recovery && combat.hp == HUNTER_HP {
+            self.saw_evade = true;
+        }
+        self.saw_bite |= combat.hp == HUNTER_HP - crate::monster::BITE_DAMAGE;
+        self.ready = self.saw_miss
+            && self.saw_evade
+            && self.saw_bite
+            && combat.hits == 1
+            && monster.hp < MONSTER_HP
+            && combat.frame(0.5).phase == Phase::Swing;
+        self.failed = !self.ready && self.tick >= 800;
     }
 }
 
@@ -75,19 +88,25 @@ fn script_running(smoke: Res<SmokeTest>) -> bool {
     !smoke.ready && !smoke.failed
 }
 
-fn feed_script(smoke: Res<SmokeTest>, mut input: ResMut<Controls>, mut camera: ResMut<CameraRig>) {
-    smoke.drive(&mut input, &mut camera);
+fn feed_script(
+    mut smoke: ResMut<SmokeTest>,
+    mut input: ResMut<Controls>,
+    mut camera: ResMut<CameraRig>,
+    combat: Res<Combat>,
+    monster: Res<Monster>,
+) {
+    smoke.drive(&mut input, &mut camera, &combat, &monster);
 }
 
-fn check_script(mut smoke: ResMut<SmokeTest>, hunter: Res<HunterState>, combat: Res<Combat>) {
-    smoke.check(&hunter, &combat);
+fn check_script(mut smoke: ResMut<SmokeTest>, combat: Res<Combat>, monster: Res<Monster>) {
+    smoke.check(&combat, &monster);
 }
 
 fn capture(mut commands: Commands, mut smoke: ResMut<SmokeTest>, time: Res<Time<Real>>) {
     if smoke.failed || time.elapsed_secs() > 30.0 {
         error!(
-            "Combat smoke test failed (tick {}, miss {}, dodge {}, capture {}).",
-            smoke.tick, smoke.saw_miss, smoke.saw_dodge, smoke.capture_started
+            "Combat smoke test failed (tick {}, miss {}, evade {}, bite {}, capture {}).",
+            smoke.tick, smoke.saw_miss, smoke.saw_evade, smoke.saw_bite, smoke.capture_started
         );
         commands.write_message(AppExit::error());
     } else if smoke.ready && !smoke.capture_started {
@@ -114,7 +133,7 @@ fn save_capture(event: On<ScreenshotCaptured>, mut commands: Commands) {
     match saved {
         Ok(()) => {
             info!(
-                "Combat smoke test passed (miss, backward dodge, hit). Saved {}.",
+                "Combat smoke test passed (miss, backward dodge before bite, hunter damage, axe damage). Saved {}.",
                 path.display()
             );
             commands.write_message(AppExit::Success);
@@ -129,37 +148,51 @@ fn save_capture(event: On<ScreenshotCaptured>, mut commands: Commands) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{combat::FIXED_HZ, locomotion::Arena};
+    use crate::{
+        combat::{ActionIntent, FIXED_HZ, advance_encounter},
+        locomotion::{Arena, HunterState},
+    };
 
     #[test]
-    fn smoke_script_records_a_miss_dodge_and_hit() {
+    fn smoke_script_evades_a_bite_and_checks_both_damage_directions() {
         let mut smoke = SmokeTest::default();
         let mut input = Controls::default();
         let mut camera = CameraRig::default();
         let mut hunter = HunterState::default();
         let mut combat = Combat::default();
+        let mut monster = Monster::default();
         let arena = Arena::default();
-        for _ in 0..180 {
-            smoke.drive(&mut input, &mut camera);
-            combat.advance(
+        for _ in 0..800 {
+            smoke.drive(&mut input, &mut camera, &combat, &monster);
+            let intent = ActionIntent {
+                movement: input.movement,
+                request: input.request.take(),
+                turn: input.turn,
+            };
+            advance_encounter(
                 &mut hunter,
+                &mut combat,
+                &mut monster,
                 &arena,
-                input.movement,
-                input.request.take(),
-                input.turn,
+                intent,
                 1.0 / FIXED_HZ as f32,
             );
-            smoke.check(&hunter, &combat);
+            smoke.check(&combat, &monster);
             if smoke.ready {
                 break;
             }
         }
         assert!(smoke.saw_miss);
-        assert!(smoke.saw_dodge);
+        assert!(smoke.saw_evade);
+        assert!(smoke.saw_bite);
         assert!(
             smoke.ready,
-            "tick {}, hunter {:?}, hits {}",
-            smoke.tick, hunter.position, combat.hits
+            "tick {}, hunter {:?}, enemy {:?}, hunter hp {}, enemy hp {}",
+            smoke.tick,
+            hunter.position,
+            monster.position(),
+            combat.hp,
+            monster.hp
         );
     }
 }

@@ -11,21 +11,41 @@ pub const START_POSITION: Vec3 = Vec3::new(0.0, 0.0, 5.0);
 const CONTACT_MARGIN: f32 = 0.001;
 
 #[derive(Clone, Copy)]
-pub struct TargetPart {
-    pub center: Vec3,
-    pub size: Vec3,
+pub struct GroundCircle {
+    pub center: Vec2,
+    pub radius: f32,
 }
 
-pub const TARGET_PARTS: [TargetPart; 2] = [
-    TargetPart {
-        center: Vec3::new(0.0, 0.9, -3.0),
-        size: Vec3::new(2.4, 1.8, 3.6),
-    },
-    TargetPart {
-        center: Vec3::new(0.0, 1.25, -0.75),
-        size: Vec3::new(1.2, 1.0, 1.1),
-    },
-];
+impl GroundCircle {
+    fn sweep(self, position: Vec2, delta: Vec2, radius: f32) -> Option<(f32, Vec2)> {
+        let origin = position - self.center;
+        let a = delta.length_squared();
+        let b = origin.dot(delta);
+        let c = origin.length_squared() - (self.radius + radius).powi(2);
+        let discriminant = b * b - a * c;
+        if b >= 0.0 || discriminant < 0.0 {
+            return None;
+        }
+        let time = ((-b - discriminant.sqrt()) / a).max(0.0);
+        (time <= 1.0).then(|| (time, (origin + delta * time).normalize_or_zero()))
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CameraObstruction {
+    pub pose: Transform,
+    pub half_size: Vec3,
+}
+
+impl CameraObstruction {
+    fn hit(self, origin: Vec3, delta: Vec3) -> Option<f32> {
+        let inverse = self.pose.rotation.inverse();
+        let local_origin = inverse * (origin - self.pose.translation);
+        Obstacle::new(-self.half_size.xz(), self.half_size.xz())
+            .with_height(-self.half_size.y, self.half_size.y)
+            .camera_hit(local_origin, inverse * delta)
+    }
+}
 
 /// Axis-aligned volume used by the ground movement and the camera boom.
 #[derive(Clone, Copy, Debug)]
@@ -46,7 +66,7 @@ impl Obstacle {
         }
     }
 
-    const fn with_height(mut self, bottom: f32, top: f32) -> Self {
+    pub const fn with_height(mut self, bottom: f32, top: f32) -> Self {
         self.bottom = bottom;
         self.top = top;
         self
@@ -122,11 +142,6 @@ pub struct Arena {
 impl Default for Arena {
     fn default() -> Self {
         let edge = ARENA_HALF_SIZE - WALL_THICKNESS * 0.5;
-        let target = TARGET_PARTS.into_iter().map(|part| {
-            let min = part.center - part.size * 0.5;
-            let max = part.center + part.size * 0.5;
-            Obstacle::new(min.xz(), max.xz()).with_height(min.y, max.y)
-        });
         let walls = [
             Obstacle::new(Vec2::new(-1000.0, -1000.0), Vec2::new(-edge, 1000.0))
                 .with_height(0.0, 0.5),
@@ -138,17 +153,23 @@ impl Default for Arena {
                 .with_height(0.0, 0.5),
         ];
         Self {
-            obstacles: target.chain(walls).collect(),
+            obstacles: walls.into(),
         }
     }
 }
 
 impl Arena {
-    pub fn move_and_slide(&self, position: Vec2, delta: Vec2, radius: f32) -> Vec2 {
+    pub fn move_and_slide(
+        &self,
+        position: Vec2,
+        delta: Vec2,
+        radius: f32,
+        actor: Option<GroundCircle>,
+    ) -> Vec2 {
         let mut position = position;
         let mut remaining = delta;
-        // In this axis-aligned arena, two independent normals stop a corner.
-        for _ in 0..3 {
+        // The extra iteration accommodates one actor contact in a wall corner.
+        for _ in 0..4 {
             if remaining.length_squared() < 1e-12 {
                 break;
             }
@@ -156,6 +177,7 @@ impl Arena {
                 .obstacles
                 .iter()
                 .filter_map(|obstacle| obstacle.expanded(radius).sweep(position, remaining))
+                .chain(actor.and_then(|actor| actor.sweep(position, remaining, radius)))
                 .min_by(|a, b| a.0.total_cmp(&b.0));
             let Some((time, normal)) = hit else {
                 position += remaining;
@@ -208,14 +230,14 @@ impl HunterState {
         Quat::from_rotation_y(self.yaw) * Vec3::new(local.x, 0.0, -local.y)
     }
 
-    pub fn walk(&mut self, input: MoveIntent, arena: &Arena, dt: f32) {
+    pub fn walk(&mut self, input: MoveIntent, arena: &Arena, actor: Option<GroundCircle>, dt: f32) {
         let heading = self.world_direction(input.direction.clamp_length_max(1.0));
         let speed = if input.running { RUN_SPEED } else { WALK_SPEED };
-        self.displace(heading * speed * dt, arena, dt);
+        self.displace(heading * speed * dt, arena, actor, dt);
     }
 
-    pub fn displace(&mut self, delta: Vec3, arena: &Arena, dt: f32) {
-        let next = arena.move_and_slide(self.position.xz(), delta.xz(), HUNTER_RADIUS);
+    pub fn displace(&mut self, delta: Vec3, arena: &Arena, actor: Option<GroundCircle>, dt: f32) {
+        let next = arena.move_and_slide(self.position.xz(), delta.xz(), HUNTER_RADIUS, actor);
         // The current flat arena has no jumping or slopes: the feet stay on y=0.
         self.position = Vec3::new(next.x, 0.0, next.y);
         self.speed = if dt > 0.0 {
@@ -258,7 +280,12 @@ impl CameraRig {
         self.distance = (self.distance - zoom).clamp(4.0, 14.0);
     }
 
-    pub fn transform(&self, hunter_position: Vec3, arena: &Arena) -> Transform {
+    pub fn transform(
+        &self,
+        hunter_position: Vec3,
+        arena: &Arena,
+        actor: Option<CameraObstruction>,
+    ) -> Transform {
         let target = hunter_position + Vec3::Y * 1.1;
         let horizontal = self.distance * self.pitch.cos();
         let desired = target
@@ -279,6 +306,7 @@ impl CameraRig {
             .obstacles
             .iter()
             .filter_map(|obstacle| obstacle.camera_hit(target, boom))
+            .chain(actor.and_then(|obstacle| obstacle.hit(target, boom)))
             .min_by(f32::total_cmp)
             .unwrap_or(1.0);
         Transform::from_translation(target + boom * fraction).looking_at(target, Vec3::Y)
@@ -302,7 +330,7 @@ mod tests {
 
     fn step(hunter: &mut HunterState, input: MoveIntent, arena: &Arena, dt: f32) {
         hunter.begin_step(0.0);
-        hunter.walk(input, arena, dt);
+        hunter.walk(input, arena, None, dt);
     }
 
     fn assert_near(a: Vec3, b: Vec3) {
@@ -368,18 +396,23 @@ mod tests {
     #[test]
     fn fast_motion_cannot_tunnel_through_monster_or_boundary() {
         let arena = Arena::default();
-        let mut state = HunterState::default();
-        step(
-            &mut state,
-            MoveIntent {
-                running: true,
-                ..input(Vec2::Y)
-            },
-            &arena,
-            10.0,
+        let blocker = GroundCircle {
+            center: Vec2::ZERO,
+            radius: 1.25,
+        };
+        let end = arena.move_and_slide(
+            Vec2::new(0.0, 5.0),
+            Vec2::new(0.0, -60.0),
+            HUNTER_RADIUS,
+            Some(blocker),
         );
-        assert!((state.position.z - 0.151).abs() < 0.002);
-        let end = arena.move_and_slide(Vec2::new(4.0, 5.0), Vec2::new(100.0, 100.0), HUNTER_RADIUS);
+        assert!((end.y - 1.601).abs() < 0.002);
+        let end = arena.move_and_slide(
+            Vec2::new(4.0, 5.0),
+            Vec2::new(100.0, 100.0),
+            HUNTER_RADIUS,
+            None,
+        );
         let limit = ARENA_HALF_SIZE - WALL_THICKNESS * 0.5 - HUNTER_RADIUS;
         assert!(end.x <= limit && end.y <= limit);
         assert!(end.x > limit - 0.01 && end.y > limit - 0.01);
@@ -390,10 +423,10 @@ mod tests {
         let arena = Arena {
             obstacles: vec![Obstacle::new(Vec2::new(1.0, -100.0), Vec2::new(2.0, 100.0))],
         };
-        let stopped = arena.move_and_slide(Vec2::ZERO, Vec2::new(4.0, 3.0), HUNTER_RADIUS);
+        let stopped = arena.move_and_slide(Vec2::ZERO, Vec2::new(4.0, 3.0), HUNTER_RADIUS, None);
         assert!((stopped.x - 0.649).abs() < 0.002);
         assert!((stopped.y - 3.0).abs() < 0.002);
-        let away = arena.move_and_slide(stopped, Vec2::new(-1.0, 0.0), HUNTER_RADIUS);
+        let away = arena.move_and_slide(stopped, Vec2::new(-1.0, 0.0), HUNTER_RADIUS, None);
         assert!((away.x - (stopped.x - 1.0)).abs() < 0.002);
     }
 
@@ -407,7 +440,7 @@ mod tests {
         rig.adjust(0.0, -1000.0, 1000.0);
         assert_eq!(rig.pitch, 0.2);
         assert_eq!(rig.distance, 4.0);
-        let pose = rig.transform(Vec3::new(15.5, 0.0, 15.5), &Arena::default());
+        let pose = rig.transform(Vec3::new(15.5, 0.0, 15.5), &Arena::default(), None);
         assert!(pose.translation.y > 0.65);
         assert!(pose.translation.x.abs() <= 15.7 && pose.translation.z.abs() <= 15.7);
         let direction = (Vec3::new(15.5, 1.1, 15.5) - pose.translation).normalize();
@@ -426,11 +459,11 @@ mod tests {
             pitch: 0.2,
             distance: 9.0,
         };
-        let blocked = rig.transform(Vec3::ZERO, &arena);
+        let blocked = rig.transform(Vec3::ZERO, &arena, None);
         assert!(blocked.translation.z < 3.0);
         assert!(blocked.translation.is_finite());
         rig.pitch = 1.15;
-        let above = rig.transform(Vec3::ZERO, &arena);
+        let above = rig.transform(Vec3::ZERO, &arena, None);
         assert!(above.translation.y > 8.0);
     }
 }

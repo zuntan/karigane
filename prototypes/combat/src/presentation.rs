@@ -5,30 +5,37 @@ use std::f32::consts::FRAC_PI_2;
 use bevy::{prelude::*, text::FontSize};
 
 use crate::{
-    combat::{ActionFrame, BLADE_OUTLINE, BLADE_THICKNESS, Combat, FIXED_HZ, Phase, SwingResult},
-    controller::{Controls, ShowHitboxes},
-    locomotion::{
-        ARENA_HALF_SIZE, Arena, CameraRig, HunterState, START_POSITION, TARGET_PARTS,
-        WALL_THICKNESS,
+    combat::{
+        ActionFrame, BLADE_OUTLINE, BLADE_THICKNESS, Combat, FIXED_HZ, FightStatus, HUNTER_HP,
+        Phase, SwingResult, fight_status,
     },
+    controller::{Controls, ShowHitboxes},
+    locomotion::{ARENA_HALF_SIZE, Arena, CameraRig, HunterState, START_POSITION, WALL_THICKNESS},
+    monster::{MONSTER_HP, Monster, MonsterPhase},
+    monster_view::{draw_monster_hitboxes, present_monster, setup_monster},
 };
 
 pub struct PresentationPlugin;
 
 impl Plugin for PresentationPlugin {
     fn build(&self, app: &mut App) {
-        app.add_systems(Startup, (setup_arena, setup_hunter, setup_hud))
-            .add_systems(
-                Update,
-                (
-                    present_hunter,
-                    follow_hunter,
-                    present_target,
-                    draw_hitboxes,
-                    update_hud,
-                    update_frame_rate,
-                ),
-            );
+        app.add_systems(
+            Startup,
+            (setup_arena, setup_hunter, setup_hud, setup_monster),
+        )
+        .add_systems(
+            Update,
+            (
+                present_hunter,
+                follow_hunter,
+                present_monster,
+                draw_hitboxes,
+                draw_monster_hitboxes,
+                update_hud,
+                update_frame_rate,
+                update_health,
+            ),
+        );
     }
 }
 
@@ -37,13 +44,6 @@ struct HunterVisual;
 
 #[derive(Component)]
 struct FollowCamera;
-
-#[derive(Component)]
-struct TargetVisual {
-    part: usize,
-    normal: Handle<StandardMaterial>,
-    flash: Handle<StandardMaterial>,
-}
 
 #[derive(Clone, Copy, Component)]
 enum HunterPart {
@@ -108,46 +108,6 @@ fn setup_arena(
         ));
     }
 
-    let target_metal = materials.add(Color::srgb(0.25, 0.18, 0.13));
-    let target_flash = materials.add(StandardMaterial {
-        base_color: Color::srgb(1.0, 0.70, 0.23),
-        emissive: LinearRgba::rgb(1.7, 0.61, 0.09),
-        ..default()
-    });
-    for (part, volume) in TARGET_PARTS.into_iter().enumerate() {
-        let tint = if part == 0 {
-            Color::srgb(0.61, 0.34, 0.21)
-        } else {
-            Color::srgb(0.76, 0.45, 0.23)
-        };
-        let normal = materials.add(tint);
-        commands
-            .spawn((
-                Name::new("Training dummy"),
-                TargetVisual {
-                    part,
-                    normal: normal.clone(),
-                    flash: target_flash.clone(),
-                },
-                Mesh3d(meshes.add(Cuboid::from_size(volume.size))),
-                MeshMaterial3d(normal),
-                Transform::from_translation(volume.center),
-            ))
-            .with_children(|parent| {
-                for x in [-0.31, 0.31] {
-                    parent.spawn((
-                        Mesh3d(meshes.add(Cuboid::new(
-                            volume.size.x * 0.09,
-                            volume.size.y * 0.13,
-                            volume.size.z + 0.008,
-                        ))),
-                        MeshMaterial3d(target_metal.clone()),
-                        Transform::from_xyz(volume.size.x * x, volume.size.y * 0.44, 0.0),
-                    ));
-                }
-            });
-    }
-
     commands.spawn((
         DirectionalLight {
             illuminance: 12_000.0,
@@ -158,7 +118,7 @@ fn setup_arena(
     commands.spawn((
         Camera3d::default(),
         FollowCamera,
-        CameraRig::default().transform(START_POSITION, &Arena::default()),
+        CameraRig::default().transform(START_POSITION, &Arena::default(), None),
     ));
 }
 
@@ -372,8 +332,11 @@ fn present_hunter(
     mut parts: Query<(&HunterPart, &mut Transform)>,
 ) {
     let alpha = time.overstep_fraction();
-    **root = hunter.visual_transform(alpha);
     let frame = combat.frame(alpha);
+    **root = hunter.visual_transform(alpha);
+    if frame.phase == Phase::Down {
+        root.rotation *= Quat::from_rotation_z(FRAC_PI_2 * 0.87);
+    }
     let mut gait = 0.0;
     if frame.phase == Phase::Ready {
         *stride = (*stride + render_time.delta_secs() * hunter.speed * 2.5) % std::f32::consts::TAU;
@@ -395,26 +358,15 @@ fn follow_hunter(
     hunter: Res<HunterState>,
     rig: Res<CameraRig>,
     arena: Res<Arena>,
+    monster: Res<Monster>,
     mut camera: Single<&mut Transform, With<FollowCamera>>,
 ) {
     let pose = hunter.visual_transform(time.overstep_fraction());
-    **camera = rig.transform(pose.translation, &arena);
-}
-
-fn present_target(
-    combat: Res<Combat>,
-    mut targets: Query<(&TargetVisual, &mut MeshMaterial3d<StandardMaterial>)>,
-) {
-    for (target, mut material) in &mut targets {
-        let desired = if combat.flashing(target.part) {
-            &target.flash
-        } else {
-            &target.normal
-        };
-        if &material.0 != desired {
-            material.0 = desired.clone();
-        }
-    }
+    **camera = rig.transform(
+        pose.translation,
+        &arena,
+        Some(monster.camera_obstacle(time.overstep_fraction())),
+    );
 }
 
 fn draw_hitboxes(
@@ -449,12 +401,6 @@ fn draw_hitboxes(
         gizmos.line(bottom[i], bottom[next], color);
         gizmos.line(top[i], bottom[i], color);
     }
-    for target in TARGET_PARTS {
-        gizmos.cube(
-            Transform::from_translation(target.center).with_scale(target.size + Vec3::splat(0.012)),
-            Color::srgb(0.40, 0.85, 0.95),
-        );
-    }
 }
 
 #[derive(Component)]
@@ -462,6 +408,12 @@ struct CombatHud;
 
 #[derive(Component)]
 struct PerformanceHud;
+
+#[derive(Clone, Copy, Component)]
+enum HealthOwner {
+    Hunter,
+    Monster,
+}
 
 fn setup_hud(mut commands: Commands) {
     let panel = |top, left, bottom, right| Node {
@@ -501,6 +453,45 @@ fn setup_hud(mut commands: Commands) {
         background,
         panel(Val::Auto, Val::Auto, px(16), px(16)),
     ));
+    commands
+        .spawn((
+            Node {
+                width: px(244),
+                flex_direction: FlexDirection::Column,
+                row_gap: px(5),
+                ..panel(px(16), Val::Auto, Val::Auto, px(16))
+            },
+            background,
+        ))
+        .with_children(|parent| {
+            for (owner, tint) in [
+                (HealthOwner::Hunter, Color::srgb(0.35, 0.78, 0.66)),
+                (HealthOwner::Monster, Color::srgb(0.88, 0.49, 0.25)),
+            ] {
+                parent.spawn((owner, Text::default(), font(16.0), TextColor(Color::WHITE)));
+                parent
+                    .spawn((
+                        Node {
+                            height: px(7),
+                            width: percent(100),
+                            margin: UiRect::bottom(px(5)),
+                            ..default()
+                        },
+                        BackgroundColor(Color::srgb(0.18, 0.23, 0.22)),
+                    ))
+                    .with_children(|bar| {
+                        bar.spawn((
+                            owner,
+                            Node {
+                                height: percent(100),
+                                width: percent(100),
+                                ..default()
+                            },
+                            BackgroundColor(tint),
+                        ));
+                    });
+            }
+        });
 }
 
 #[derive(Default)]
@@ -513,6 +504,7 @@ fn update_hud(
     fixed: Res<Time<Fixed>>,
     hunter: Res<HunterState>,
     combat: Res<Combat>,
+    monster: Res<Monster>,
     input: Res<Controls>,
     enabled: Res<ShowHitboxes>,
     mut status: Single<(&mut Text, &mut TextColor), With<CombatHud>>,
@@ -526,14 +518,23 @@ fn update_hud(
         Phase::Swing => "SWING",
         Phase::Recovery => "RECOVERY",
         Phase::Dodge => "DODGE",
+        Phase::Hurt => "HIT STUN",
+        Phase::Down => "HUNTER DOWN",
     };
     let result = match combat.last_swing {
         Some(SwingResult::Hit) => "   |   LAST  HIT",
         Some(SwingResult::Miss) => "   |   LAST  MISS",
         None => "",
     };
-    let mut line = format!("{label}   |   HITS  {}{result}", combat.hits);
-    if enabled.0 && frame.phase != Phase::Ready {
+    let mut line = match fight_status(&combat, &monster) {
+        FightStatus::Fighting => format!("{label}   |   HITS  {}{result}", combat.hits),
+        FightStatus::Victory => "MONSTER SLAIN   |   R  Rematch".to_owned(),
+        FightStatus::Defeat => "HUNTER DOWN   |   R  Retry".to_owned(),
+    };
+    if enabled.0
+        && fight_status(&combat, &monster) == FightStatus::Fighting
+        && frame.phase != Phase::Ready
+    {
         let window = if frame.phase == Phase::Swing {
             "ACTIVE"
         } else {
@@ -551,6 +552,48 @@ fn update_hud(
         } else {
             Color::WHITE
         };
+    }
+}
+
+fn update_health(
+    time: Res<Time<Fixed>>,
+    combat: Res<Combat>,
+    monster: Res<Monster>,
+    mut labels: Query<(&HealthOwner, &mut Text, &mut TextColor)>,
+    mut bars: Query<(&HealthOwner, &mut Node), Without<Text>>,
+) {
+    let (phase, color) = match monster.phase(time.overstep_fraction()) {
+        MonsterPhase::Waiting => ("WAITING", Color::WHITE),
+        MonsterPhase::Approach => ("APPROACH", Color::WHITE),
+        MonsterPhase::Tell => ("WINDUP", Color::srgb(1.0, 0.70, 0.33)),
+        MonsterPhase::Bite => ("BITE", Color::srgb(1.0, 0.47, 0.39)),
+        MonsterPhase::Recovery => ("RECOVERY", Color::WHITE),
+        MonsterPhase::Down => ("DOWN", Color::srgb(0.69, 0.74, 0.72)),
+    };
+    for (owner, mut text, mut tint) in &mut labels {
+        let (line, desired) = match owner {
+            HealthOwner::Hunter => (format!("HUNTER  {} / {HUNTER_HP}", combat.hp), Color::WHITE),
+            HealthOwner::Monster => (
+                format!("MONSTER  {} / {MONSTER_HP}\n{phase}", monster.hp),
+                color,
+            ),
+        };
+        if text.0 != line {
+            text.0 = line;
+        }
+        if tint.0 != desired {
+            tint.0 = desired;
+        }
+    }
+    for (owner, mut bar) in &mut bars {
+        let ratio = match owner {
+            HealthOwner::Hunter => combat.hp as f32 / HUNTER_HP as f32,
+            HealthOwner::Monster => monster.hp as f32 / MONSTER_HP as f32,
+        };
+        let width = percent(ratio * 100.0);
+        if bar.width != width {
+            bar.width = width;
+        }
     }
 }
 
@@ -583,8 +626,9 @@ mod tests {
             .init_resource::<Combat>()
             .init_resource::<Arena>()
             .init_resource::<CameraRig>()
-            .add_systems(Startup, (setup_arena, setup_hunter))
-            .add_systems(Update, (present_hunter, follow_hunter, present_target));
+            .init_resource::<Monster>()
+            .add_systems(Startup, (setup_arena, setup_hunter, setup_monster))
+            .add_systems(Update, (present_hunter, follow_hunter, present_monster));
         app.update();
         let world = app.world_mut();
         let mut parts = world.query::<(&HunterPart, &Transform)>();
