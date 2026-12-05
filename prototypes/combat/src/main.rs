@@ -1,10 +1,16 @@
-//! First milestone: render the arena and placeholder actors before adding combat.
+//! Movement practice in a small arena, before adding combat.
+
+mod controller;
+mod locomotion;
 
 use bevy::{
     app::AppExit,
     prelude::*,
     render::view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
 };
+
+use controller::{FollowCamera, HunterVisual, MovementPlugin};
+use locomotion::{ARENA_HALF_SIZE, Arena, CameraRig, MoveIntent, START_POSITION, WALL_THICKNESS};
 
 #[derive(Resource, Default)]
 struct SmokeTest {
@@ -16,17 +22,19 @@ fn main() {
     app.insert_resource(ClearColor(Color::srgb(0.075, 0.095, 0.12)))
         .add_plugins(DefaultPlugins.set(WindowPlugin {
             primary_window: Some(Window {
-                title: "Karigane | Combat prototype | Esc: quit".into(),
+                title: "Karigane | Movement practice | Esc: quit".into(),
                 resolution: (1280, 720).into(),
                 ..default()
             }),
             ..default()
         }))
+        .add_plugins(MovementPlugin)
         .add_systems(Startup, setup_arena)
         .add_systems(Update, quit_on_escape);
 
     if std::env::args().any(|arg| arg == "--smoke-test") {
         app.init_resource::<SmokeTest>()
+            .add_systems(PreUpdate, smoke_input.after(controller::read_controls))
             .add_systems(Update, capture_smoke_test);
     }
 
@@ -47,7 +55,13 @@ fn setup_arena(
 
     commands.spawn((
         Name::new("Arena floor (32m)"),
-        Mesh3d(meshes.add(Plane3d::default().mesh().size(32.0, 32.0))),
+        Mesh3d(
+            meshes.add(
+                Plane3d::default()
+                    .mesh()
+                    .size(ARENA_HALF_SIZE * 2.0, ARENA_HALF_SIZE * 2.0),
+            ),
+        ),
         MeshMaterial3d(ground),
     ));
 
@@ -68,7 +82,7 @@ fn setup_arena(
         ));
     }
 
-    let wall = meshes.add(Cuboid::new(32.0, 0.5, 0.3));
+    let wall = meshes.add(Cuboid::new(ARENA_HALF_SIZE * 2.0, 0.5, WALL_THICKNESS));
     for (position, yaw) in [
         (Vec3::new(0.0, 0.25, -16.0), 0.0),
         (Vec3::new(0.0, 0.25, 16.0), 0.0),
@@ -76,30 +90,39 @@ fn setup_arena(
         (Vec3::new(16.0, 0.25, 0.0), std::f32::consts::FRAC_PI_2),
     ] {
         commands.spawn((
-            Name::new("Boundary marker (no collision yet)"),
+            Name::new("Arena boundary"),
             Mesh3d(wall.clone()),
             MeshMaterial3d(stone.clone()),
             Transform::from_translation(position).with_rotation(Quat::from_rotation_y(yaw)),
         ));
     }
 
-    commands.spawn((
-        Name::new("Hunter placeholder"),
-        Mesh3d(meshes.add(Capsule3d::new(0.35, 1.1))),
-        MeshMaterial3d(hunter),
-        Transform::from_xyz(0.0, 0.9, 3.0),
-    ));
-    commands.spawn((
-        Name::new("Weapon placeholder"),
-        Mesh3d(meshes.add(Cuboid::new(0.12, 0.12, 1.6))),
-        MeshMaterial3d(weapon),
-        Transform::from_xyz(0.55, 0.95, 2.5),
-    ));
+    commands
+        .spawn((
+            Name::new("Hunter"),
+            HunterVisual,
+            Transform::from_translation(START_POSITION),
+            Visibility::default(),
+        ))
+        .with_children(|parent| {
+            parent.spawn((
+                Name::new("Hunter placeholder"),
+                Mesh3d(meshes.add(Capsule3d::new(locomotion::HUNTER_RADIUS, 1.1))),
+                MeshMaterial3d(hunter),
+                Transform::from_xyz(0.0, 0.9, 0.0),
+            ));
+            parent.spawn((
+                Name::new("Weapon and facing marker"),
+                Mesh3d(meshes.add(Cuboid::new(0.12, 0.12, 1.6))),
+                MeshMaterial3d(weapon),
+                Transform::from_xyz(0.55, 0.95, -0.5),
+            ));
+        });
     commands.spawn((
         Name::new("Monster volume placeholder"),
         Mesh3d(meshes.add(Cuboid::new(2.4, 1.8, 3.6))),
         MeshMaterial3d(target.clone()),
-        Transform::from_xyz(0.0, 1.2, -3.0),
+        Transform::from_xyz(0.0, 0.9, -3.0),
     ));
     commands.spawn((
         Name::new("Monster facing marker"),
@@ -117,9 +140,34 @@ fn setup_arena(
     ));
     commands.spawn((
         Camera3d::default(),
-        Transform::from_xyz(11.0, 10.0, 15.0).looking_at(Vec3::ZERO, Vec3::Y),
+        FollowCamera,
+        CameraRig::default().transform(START_POSITION, &Arena::default()),
     ));
-    info!("Arena ready. Movement and combat are not implemented yet. Esc: quit.");
+    info!(
+        "Movement ready. WASD: move, Shift: run, right drag/arrows: look, wheel: zoom, R: reset, Esc: quit."
+    );
+}
+
+// Drive the same intent and camera resources as normal input during GPU validation.
+fn smoke_input(
+    time: Res<Time>,
+    smoke: Res<SmokeTest>,
+    mut input: ResMut<MoveIntent>,
+    mut camera: ResMut<CameraRig>,
+) {
+    let direction = match smoke.frames {
+        0..60 => Vec2::X,
+        60..120 => Vec2::Y,
+        _ => Vec2::ZERO,
+    };
+    if (120..150).contains(&smoke.frames) {
+        camera.adjust(time.delta_secs() * 0.8, 0.0, 0.0);
+    }
+    *input = MoveIntent {
+        direction,
+        running: smoke.frames >= 60,
+        camera_yaw: camera.yaw,
+    };
 }
 
 fn quit_on_escape(input: Res<ButtonInput<KeyCode>>, mut commands: Commands) {
