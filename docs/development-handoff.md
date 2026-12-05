@@ -148,3 +148,7 @@
 次に必要な確認は、フレーム時間の表示、代表場面の作成、解像度別計測、NVIDIAの不一致と用途・利用状況の調査。ドライバー修復やOS再起動は今回実行していない。
 
 参考：[カプコンの3G HD Ver.サポート](https://www.capcom.co.jp/support/faq/platform_n_wiiu_monsterhunter_3G_HD_059887.html)、[Wii U公式仕様](https://www.nintendo.co.jp/hardware/wiiu/specs/index.html)、[NVIDIAの対応GPU一覧](https://download.nvidia.com/XFree86/Linux-x86_64/580.119.02/README/supportedchips.html)。
+
+## 呼び名と実装の委任（2026-12-05）
+
+ユーザー指定の呼び名：マスター＝ユーザー、センパイ＝この会話の主担当、助手＝GPT-6.2 Sol、師匠＝GPT-6.2 Astra。机の「呼び名」カードに記録。③攻撃・回避は助手へ実装を委任し、センパイが仕様の整合性確認・レビュー・実機検証・机の更新を担当する。実装担当のサブエージェントをGPT-6.2 Solで起動し、決定済み仕様を引き渡した。
