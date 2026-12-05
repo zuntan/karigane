@@ -1,4 +1,4 @@
-//! Device input and presentation bridge for the fixed-step movement model.
+//! Samples device input before Bevy runs the fixed-step simulation.
 
 use bevy::{
     ecs::system::SystemParam,
@@ -7,25 +7,32 @@ use bevy::{
         mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine},
     },
     prelude::*,
-    text::FontSize,
-    window::PrimaryWindow,
+    window::{PrimaryWindow, WindowFocused},
 };
 
-use crate::locomotion::{Arena, CameraRig, HunterState, MoveIntent};
+use crate::{
+    combat::{ActionRequest, Combat, FIXED_HZ},
+    locomotion::{Arena, CameraRig, HunterState, MoveIntent},
+};
 
-pub struct MovementPlugin;
+pub struct ControllerPlugin;
 
-#[derive(Component)]
-pub struct HunterVisual;
+#[derive(SystemSet, Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ControllerStep;
 
-#[derive(Component)]
-pub struct FollowCamera;
+#[derive(Resource, Default)]
+pub struct Controls {
+    pub movement: MoveIntent,
+    pub request: Option<ActionRequest>,
+    pub turn: f32,
+    reset: bool,
+}
 
-#[derive(Component)]
-struct MovementHud;
+#[derive(Resource, Default)]
+pub struct ShowHitboxes(pub bool);
 
 #[derive(SystemParam)]
-pub struct DeviceInput<'w> {
+struct Devices<'w> {
     keys: Res<'w, ButtonInput<KeyCode>>,
     mouse: Res<'w, ButtonInput<MouseButton>>,
     motion: Res<'w, AccumulatedMouseMotion>,
@@ -33,199 +40,340 @@ pub struct DeviceInput<'w> {
     scroll_ratio: Res<'w, MouseScrollPixelsPerLine>,
 }
 
-impl Plugin for MovementPlugin {
+impl Plugin for ControllerPlugin {
     fn build(&self, app: &mut App) {
         app.init_resource::<Arena>()
             .init_resource::<HunterState>()
-            .init_resource::<MoveIntent>()
+            .init_resource::<Combat>()
+            .init_resource::<Controls>()
             .init_resource::<CameraRig>()
-            .insert_resource(Time::<Fixed>::from_hz(60.0))
-            .add_systems(Startup, setup_hud)
+            .init_resource::<ShowHitboxes>()
+            .insert_resource(Time::<Fixed>::from_hz(FIXED_HZ))
             .add_systems(PreUpdate, read_controls.after(InputSystems))
-            .add_systems(FixedUpdate, simulate_movement)
-            .add_systems(Update, (present_movement, update_hud));
+            .add_systems(FixedUpdate, simulate.in_set(ControllerStep));
     }
 }
 
-// Read once per display frame; fixed updates can consume the same held intent.
-pub fn read_controls(
+fn read_controls(
     time: Res<Time>,
-    devices: DeviceInput,
-    window: Single<&Window, With<PrimaryWindow>>,
-    mut intent: ResMut<MoveIntent>,
-    mut state: ResMut<HunterState>,
+    devices: Devices,
+    window: Single<(Entity, &Window), With<PrimaryWindow>>,
+    mut focus_events: MessageReader<WindowFocused>,
+    mut input: ResMut<Controls>,
     mut rig: ResMut<CameraRig>,
+    mut show_hitboxes: ResMut<ShowHitboxes>,
 ) {
-    let keys = &devices.keys;
-    *intent = MoveIntent::default();
-    // Losing focus must never leave the player walking or the camera turning.
-    if !window.focused {
+    let (entity, window) = *window;
+    let lost_focus = focus_events
+        .read()
+        .filter(|event| event.window == entity && !event.focused)
+        .last()
+        .is_some();
+    if lost_focus || !window.focused {
+        *input = Controls::default();
         return;
     }
+    let keys = &devices.keys;
+    if keys.just_pressed(KeyCode::F1) {
+        show_hitboxes.0 = !show_hitboxes.0;
+    }
     if keys.just_pressed(KeyCode::KeyR) {
-        *state = HunterState::default();
-        *rig = CameraRig::default();
+        *input = Controls {
+            reset: true,
+            ..default()
+        };
+    }
+    if input.reset {
         return;
     }
     let axis = |positive, negative| {
         u8::from(keys.pressed(positive)) as f32 - u8::from(keys.pressed(negative)) as f32
     };
     let dt = time.delta_secs().min(0.1);
-    let mut yaw = -axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * 1.7 * dt;
+    let camera_yaw = -axis(KeyCode::ArrowRight, KeyCode::ArrowLeft) * 1.7 * dt;
     let mut pitch = axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * 1.2 * dt;
+    let mut body_yaw = 0.0;
     if devices.mouse.pressed(MouseButton::Right) {
-        yaw -= devices.motion.delta.x * 0.004;
+        body_yaw = -devices.motion.delta.x * 0.004;
         pitch += devices.motion.delta.y * 0.004;
     }
     rig.adjust(
-        yaw,
+        camera_yaw + body_yaw,
         pitch,
         devices.scroll.to_lines(&devices.scroll_ratio).delta.y * 0.7,
     );
-    *intent = MoveIntent {
+    input.turn += body_yaw;
+    input.movement = MoveIntent {
         direction: Vec2::new(
             axis(KeyCode::KeyD, KeyCode::KeyA),
             axis(KeyCode::KeyW, KeyCode::KeyS),
         ),
         running: keys.pressed(KeyCode::ShiftLeft) || keys.pressed(KeyCode::ShiftRight),
-        camera_yaw: rig.yaw,
     };
-}
 
-fn simulate_movement(
-    time: Res<Time<Fixed>>,
-    intent: Res<MoveIntent>,
-    arena: Res<Arena>,
-    mut hunter: ResMut<HunterState>,
-) {
-    hunter.advance(*intent, &arena, time.delta_secs());
-}
-
-fn present_movement(
-    time: Res<Time<Fixed>>,
-    hunter: Res<HunterState>,
-    rig: Res<CameraRig>,
-    arena: Res<Arena>,
-    mut visual: Single<&mut Transform, (With<HunterVisual>, Without<FollowCamera>)>,
-    mut camera: Single<&mut Transform, (With<FollowCamera>, Without<HunterVisual>)>,
-) {
-    let pose = hunter.visual_transform(time.overstep_fraction());
-    **visual = pose;
-    **camera = rig.transform(pose.translation, &arena);
-}
-
-fn setup_hud(mut commands: Commands) {
-    commands.spawn((
-        Text::new("WASD  Move    Shift  Run\nRight drag / Arrows  Look    Wheel  Zoom\nR  Reset    Esc  Quit"),
-        TextFont { font_size: FontSize::Px(19.0), ..default() },
-        TextColor(Color::srgb(0.94, 0.96, 0.98)),
-        BackgroundColor(Color::srgba(0.035, 0.05, 0.065, 0.88)),
-        Node {
-            position_type: PositionType::Absolute,
-            top: px(16),
-            left: px(16),
-            padding: UiRect::all(px(12)),
-            ..default()
-        },
-    ));
-    commands.spawn((
-        MovementHud,
-        Text::default(),
-        TextFont {
-            font_size: FontSize::Px(18.0),
-            ..default()
-        },
-        TextColor(Color::WHITE),
-        BackgroundColor(Color::srgba(0.035, 0.05, 0.065, 0.88)),
-        Node {
-            position_type: PositionType::Absolute,
-            bottom: px(16),
-            left: px(16),
-            padding: UiRect::all(px(12)),
-            ..default()
-        },
-    ));
-}
-
-fn update_hud(
-    hunter: Res<HunterState>,
-    input: Res<MoveIntent>,
-    mut text: Single<&mut Text, With<MovementHud>>,
-) {
-    let action = if hunter.speed < 0.05 {
-        "IDLE"
-    } else if input.running {
-        "RUN"
+    // One action can start per tick. Keep the first request through frames with no
+    // fixed update, and let an attack take precedence when both arrive together.
+    let request = if devices.mouse.just_pressed(MouseButton::Left) {
+        Some(ActionRequest::Attack)
+    } else if keys.just_pressed(KeyCode::Space) {
+        Some(ActionRequest::Dodge(input.movement.direction))
     } else {
-        "WALK"
+        None
     };
-    text.0 = format!(
-        "{action}   {:.1} m/s   |   X {:+.1}  Z {:+.1}",
-        hunter.speed, hunter.position.x, hunter.position.z
+    input.request = input.request.or(request);
+}
+
+pub fn simulate(
+    time: Res<Time<Fixed>>,
+    arena: Res<Arena>,
+    mut input: ResMut<Controls>,
+    mut hunter: ResMut<HunterState>,
+    mut combat: ResMut<Combat>,
+    mut rig: ResMut<CameraRig>,
+) {
+    if input.reset {
+        *input = Controls::default();
+        *hunter = HunterState::default();
+        *combat = Combat::default();
+        *rig = CameraRig::default();
+        return;
+    }
+    // Taking the request even when busy keeps it from starting a later action.
+    let request = input.request.take();
+    let turn = std::mem::take(&mut input.turn);
+    combat.advance(
+        &mut hunter,
+        &arena,
+        input.movement,
+        request,
+        turn,
+        time.delta_secs(),
     );
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::{
+        input::{
+            ButtonState, InputPlugin,
+            keyboard::{Key, KeyboardInput},
+            mouse::{MouseButtonInput, MouseMotion},
+        },
+        time::{TimePlugin, TimeUpdateStrategy},
+    };
 
-    fn control_app() -> App {
-        let mut app = App::new();
-        app.insert_resource(Time::<()>::default())
-            .init_resource::<ButtonInput<KeyCode>>()
-            .init_resource::<ButtonInput<MouseButton>>()
-            .init_resource::<AccumulatedMouseMotion>()
-            .init_resource::<AccumulatedMouseScroll>()
-            .init_resource::<MouseScrollPixelsPerLine>()
-            .init_resource::<MoveIntent>()
-            .init_resource::<HunterState>()
-            .init_resource::<CameraRig>()
-            .add_systems(Update, read_controls);
-        app.world_mut().spawn((Window::default(), PrimaryWindow));
-        app
+    use crate::{combat::Phase, locomotion::START_POSITION};
+
+    struct TestApp {
+        app: App,
+        window: Entity,
     }
 
-    #[test]
-    fn keyboard_intent_is_cleared_when_window_loses_focus() {
-        let mut app = control_app();
-        {
-            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
-            keys.press(KeyCode::KeyW);
-            keys.press(KeyCode::KeyD);
-            keys.press(KeyCode::ShiftLeft);
+    impl TestApp {
+        fn new() -> Self {
+            let mut app = App::new();
+            app.add_plugins((TimePlugin, InputPlugin, ControllerPlugin))
+                .add_message::<WindowFocused>()
+                .insert_resource(TimeUpdateStrategy::FixedTimesteps(0));
+            let window = app
+                .world_mut()
+                .spawn((Window::default(), PrimaryWindow))
+                .id();
+            app.update();
+            Self { app, window }
         }
-        app.update();
-        let intent = *app.world().resource::<MoveIntent>();
-        assert_eq!(intent.direction, Vec2::ONE);
-        assert!(intent.running);
-        let world = app.world_mut();
-        let mut windows = world.query::<&mut Window>();
-        windows.single_mut(world).unwrap().focused = false;
-        app.update();
-        assert_eq!(app.world().resource::<MoveIntent>().direction, Vec2::ZERO);
-        assert!(!app.world().resource::<MoveIntent>().running);
+
+        fn frame(&mut self, steps: u32) {
+            self.app
+                .insert_resource(TimeUpdateStrategy::FixedTimesteps(steps))
+                .update();
+        }
+
+        fn key(&mut self, key_code: KeyCode, state: ButtonState) {
+            self.app.world_mut().write_message(KeyboardInput {
+                key_code,
+                logical_key: Key::Space,
+                state,
+                text: None,
+                repeat: false,
+                window: self.window,
+            });
+        }
+
+        fn mouse(&mut self, button: MouseButton, state: ButtonState) {
+            self.app.world_mut().write_message(MouseButtonInput {
+                button,
+                state,
+                window: self.window,
+            });
+        }
+
+        fn click(&mut self) {
+            self.mouse(MouseButton::Left, ButtonState::Pressed);
+            self.mouse(MouseButton::Left, ButtonState::Released);
+        }
+
+        fn state<T: Resource>(&self) -> &T {
+            self.app.world().resource::<T>()
+        }
     }
 
     #[test]
-    fn reset_key_restores_actor_and_camera_together() {
-        let mut app = control_app();
-        app.world_mut().resource_mut::<HunterState>().position = Vec3::new(12.0, 0.0, 12.0);
-        app.world_mut()
+    fn click_survives_zero_fixed_updates_and_is_consumed_once() {
+        let mut test = TestApp::new();
+        test.click();
+        test.frame(0);
+        assert!(test.state::<Combat>().is_ready());
+        test.frame(0);
+        assert_eq!(
+            test.state::<Controls>().request,
+            Some(ActionRequest::Attack)
+        );
+        test.frame(3);
+        assert_eq!(test.state::<Combat>().frame(1.0).phase, Phase::Windup);
+        assert!((test.state::<Combat>().frame(1.0).ticks_left - 21.0).abs() < 0.001);
+        assert_eq!(test.state::<Controls>().request, None);
+        for _ in 0..6 {
+            test.frame(10);
+        }
+        assert!(test.state::<Combat>().is_ready());
+    }
+
+    #[test]
+    fn action_requests_during_the_last_busy_tick_do_not_start_on_the_next_tick() {
+        let mut test = TestApp::new();
+        test.click();
+        for steps in [10, 10, 10, 10, 10, 9] {
+            test.frame(steps);
+        }
+        assert_eq!(test.state::<Combat>().frame(1.0).phase, Phase::Recovery);
+        test.key(KeyCode::Space, ButtonState::Pressed);
+        test.frame(0);
+        test.click();
+        test.frame(4);
+        assert!(test.state::<Combat>().is_ready());
+        assert!(
+            test.state::<HunterState>()
+                .position
+                .distance(START_POSITION - Vec3::Z * 0.75)
+                < 0.002
+        );
+    }
+
+    #[test]
+    fn dodge_keeps_the_direction_sampled_with_the_press() {
+        let mut test = TestApp::new();
+        test.key(KeyCode::KeyD, ButtonState::Pressed);
+        test.key(KeyCode::Space, ButtonState::Pressed);
+        test.frame(0);
+        test.key(KeyCode::KeyD, ButtonState::Released);
+        test.key(KeyCode::KeyS, ButtonState::Pressed);
+        test.frame(0);
+        test.frame(12);
+        assert_eq!(test.state::<Combat>().frame(1.0).phase, Phase::Dodge);
+        assert!(
+            test.state::<HunterState>()
+                .position
+                .distance(START_POSITION + Vec3::X * 1.45)
+                < 0.002
+        );
+        test.frame(9);
+        assert!(test.state::<Combat>().is_ready());
+        test.frame(1);
+        assert!(test.state::<Combat>().is_ready());
+        assert!(test.state::<HunterState>().position.z > START_POSITION.z);
+    }
+
+    #[test]
+    fn arrows_turn_only_the_camera_and_right_drag_turns_both_once() {
+        let mut test = TestApp::new();
+        test.key(KeyCode::ArrowLeft, ButtonState::Pressed);
+        test.frame(2);
+        assert!(test.state::<CameraRig>().yaw > CameraRig::default().yaw);
+        assert_eq!(test.state::<HunterState>().yaw, 0.0);
+        test.key(KeyCode::ArrowLeft, ButtonState::Released);
+        let before = test.state::<CameraRig>().yaw;
+        test.mouse(MouseButton::Right, ButtonState::Pressed);
+        test.app.world_mut().write_message(MouseMotion {
+            delta: Vec2::new(-100.0, 0.0),
+        });
+        test.frame(0);
+        assert!((test.state::<CameraRig>().yaw - before - 0.4).abs() < 0.001);
+        assert_eq!(test.state::<HunterState>().yaw, 0.0);
+        test.frame(4);
+        assert!((test.state::<HunterState>().yaw - 0.4).abs() < 0.001);
+    }
+
+    #[test]
+    fn focus_loss_clears_held_and_pending_controls_even_if_focus_returns_in_the_frame() {
+        let mut test = TestApp::new();
+        test.click();
+        test.key(KeyCode::KeyW, ButtonState::Pressed);
+        test.key(KeyCode::ShiftLeft, ButtonState::Pressed);
+        test.mouse(MouseButton::Right, ButtonState::Pressed);
+        test.app.world_mut().write_message(MouseMotion {
+            delta: Vec2::new(-100.0, 0.0),
+        });
+        test.frame(0);
+        let input = test.state::<Controls>();
+        assert_eq!(input.movement.direction, Vec2::Y);
+        assert!(input.movement.running);
+        assert_ne!(input.turn, 0.0);
+        let window = test.window;
+        for focused in [false, true] {
+            test.app
+                .world_mut()
+                .write_message(WindowFocused { window, focused });
+        }
+        test.frame(3);
+        let input = test.state::<Controls>();
+        assert_eq!(input.movement.direction, Vec2::ZERO);
+        assert!(!input.movement.running);
+        assert_eq!(input.request, None);
+        assert_eq!(input.turn, 0.0);
+        assert_eq!(test.state::<HunterState>().position, START_POSITION);
+        assert_eq!(test.state::<HunterState>().yaw, 0.0);
+        assert!(test.state::<Combat>().is_ready());
+    }
+
+    #[test]
+    fn reset_clears_the_actor_camera_active_swing_pending_action_and_hit_history() {
+        let mut test = TestApp::new();
+        test.app
+            .world_mut()
+            .resource_mut::<HunterState>()
+            .position
+            .z = 1.50;
+        test.app
+            .world_mut()
             .resource_mut::<CameraRig>()
             .adjust(1.0, 0.5, 3.0);
-        app.world_mut()
-            .resource_mut::<ButtonInput<KeyCode>>()
-            .press(KeyCode::KeyR);
-        app.update();
-        let state = app.world().resource::<HunterState>();
-        assert_eq!(state.position, crate::locomotion::START_POSITION);
-        assert_eq!(state.previous_position, state.position);
-        let rig = app.world().resource::<CameraRig>();
+        test.click();
+        for steps in [10, 10, 10, 5] {
+            test.frame(steps);
+        }
+        assert_eq!(test.state::<Combat>().hits, 1);
+        assert_eq!(test.state::<Combat>().frame(1.0).phase, Phase::Swing);
+        test.key(KeyCode::Space, ButtonState::Pressed);
+        test.frame(0);
+        test.key(KeyCode::KeyR, ButtonState::Pressed);
+        test.frame(0);
+        test.frame(3);
+        let hunter = test.state::<HunterState>();
+        assert_eq!(hunter.position, START_POSITION);
+        assert_eq!(hunter.previous_position, hunter.position);
+        let camera = test.state::<CameraRig>();
         let defaults = CameraRig::default();
         assert_eq!(
-            (rig.yaw, rig.pitch, rig.distance),
+            (camera.yaw, camera.pitch, camera.distance),
             (defaults.yaw, defaults.pitch, defaults.distance)
         );
-        assert_eq!(app.world().resource::<MoveIntent>().direction, Vec2::ZERO);
+        let combat = test.state::<Combat>();
+        assert!(combat.is_ready());
+        assert_eq!(combat.hits, 0);
+        assert_eq!(combat.last_swing, None);
+        assert!(!combat.flashing(0) && !combat.flashing(1));
+        assert_eq!(test.state::<Controls>().request, None);
     }
 }

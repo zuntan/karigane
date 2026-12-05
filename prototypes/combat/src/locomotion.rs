@@ -10,7 +10,24 @@ pub const RUN_SPEED: f32 = 6.0;
 pub const START_POSITION: Vec3 = Vec3::new(0.0, 0.0, 5.0);
 const CONTACT_MARGIN: f32 = 0.001;
 
-/// The collider is a conservative square around the capsule's footprint.
+#[derive(Clone, Copy)]
+pub struct TargetPart {
+    pub center: Vec3,
+    pub size: Vec3,
+}
+
+pub const TARGET_PARTS: [TargetPart; 2] = [
+    TargetPart {
+        center: Vec3::new(0.0, 0.9, -3.0),
+        size: Vec3::new(2.4, 1.8, 3.6),
+    },
+    TargetPart {
+        center: Vec3::new(0.0, 1.25, -0.75),
+        size: Vec3::new(1.2, 1.0, 1.1),
+    },
+];
+
+/// Axis-aligned volume used by the ground movement and the camera boom.
 #[derive(Clone, Copy, Debug)]
 pub struct Obstacle {
     pub min: Vec2,
@@ -105,20 +122,23 @@ pub struct Arena {
 impl Default for Arena {
     fn default() -> Self {
         let edge = ARENA_HALF_SIZE - WALL_THICKNESS * 0.5;
+        let target = TARGET_PARTS.into_iter().map(|part| {
+            let min = part.center - part.size * 0.5;
+            let max = part.center + part.size * 0.5;
+            Obstacle::new(min.xz(), max.xz()).with_height(min.y, max.y)
+        });
+        let walls = [
+            Obstacle::new(Vec2::new(-1000.0, -1000.0), Vec2::new(-edge, 1000.0))
+                .with_height(0.0, 0.5),
+            Obstacle::new(Vec2::new(edge, -1000.0), Vec2::new(1000.0, 1000.0))
+                .with_height(0.0, 0.5),
+            Obstacle::new(Vec2::new(-1000.0, -1000.0), Vec2::new(1000.0, -edge))
+                .with_height(0.0, 0.5),
+            Obstacle::new(Vec2::new(-1000.0, edge), Vec2::new(1000.0, 1000.0))
+                .with_height(0.0, 0.5),
+        ];
         Self {
-            obstacles: vec![
-                // These match the body and head meshes in setup_arena.
-                Obstacle::new(Vec2::new(-1.2, -4.8), Vec2::new(1.2, -1.2)).with_height(0.0, 1.8),
-                Obstacle::new(Vec2::new(-0.6, -1.3), Vec2::new(0.6, -0.2)).with_height(0.75, 1.75),
-                Obstacle::new(Vec2::new(-1000.0, -1000.0), Vec2::new(-edge, 1000.0))
-                    .with_height(0.0, 0.5),
-                Obstacle::new(Vec2::new(edge, -1000.0), Vec2::new(1000.0, 1000.0))
-                    .with_height(0.0, 0.5),
-                Obstacle::new(Vec2::new(-1000.0, -1000.0), Vec2::new(1000.0, -edge))
-                    .with_height(0.0, 0.5),
-                Obstacle::new(Vec2::new(-1000.0, edge), Vec2::new(1000.0, 1000.0))
-                    .with_height(0.0, 0.5),
-            ],
+            obstacles: target.chain(walls).collect(),
         }
     }
 }
@@ -149,12 +169,11 @@ impl Arena {
     }
 }
 
-#[derive(Resource, Default, Clone, Copy)]
+#[derive(Default, Clone, Copy)]
 pub struct MoveIntent {
-    /// x: right, y: forward; interpreted relative to the camera's yaw.
+    /// x: right, y: forward, both relative to the hunter's facing.
     pub direction: Vec2,
     pub running: bool,
-    pub camera_yaw: f32,
 }
 
 #[derive(Resource)]
@@ -179,14 +198,24 @@ impl Default for HunterState {
 }
 
 impl HunterState {
-    pub fn advance(&mut self, input: MoveIntent, arena: &Arena, dt: f32) {
+    pub fn begin_step(&mut self, yaw_delta: f32) {
         self.previous_position = self.position;
         self.previous_yaw = self.yaw;
-        let axis = input.direction.clamp_length_max(1.0);
-        let heading = Quat::from_rotation_y(input.camera_yaw) * Vec3::new(axis.x, 0.0, -axis.y);
+        self.yaw = (self.yaw + yaw_delta).rem_euclid(std::f32::consts::TAU);
+    }
+
+    pub fn world_direction(&self, local: Vec2) -> Vec3 {
+        Quat::from_rotation_y(self.yaw) * Vec3::new(local.x, 0.0, -local.y)
+    }
+
+    pub fn walk(&mut self, input: MoveIntent, arena: &Arena, dt: f32) {
+        let heading = self.world_direction(input.direction.clamp_length_max(1.0));
         let speed = if input.running { RUN_SPEED } else { WALK_SPEED };
-        let next =
-            arena.move_and_slide(self.position.xz(), heading.xz() * speed * dt, HUNTER_RADIUS);
+        self.displace(heading * speed * dt, arena, dt);
+    }
+
+    pub fn displace(&mut self, delta: Vec3, arena: &Arena, dt: f32) {
+        let next = arena.move_and_slide(self.position.xz(), delta.xz(), HUNTER_RADIUS);
         // The current flat arena has no jumping or slopes: the feet stay on y=0.
         self.position = Vec3::new(next.x, 0.0, next.y);
         self.speed = if dt > 0.0 {
@@ -194,9 +223,6 @@ impl HunterState {
         } else {
             0.0
         };
-        if heading.length_squared() > 1e-6 {
-            self.yaw = (-heading.x).atan2(-heading.z);
-        }
     }
 
     pub fn visual_transform(&self, alpha: f32) -> Transform {
@@ -274,6 +300,11 @@ mod tests {
         }
     }
 
+    fn step(hunter: &mut HunterState, input: MoveIntent, arena: &Arena, dt: f32) {
+        hunter.begin_step(0.0);
+        hunter.walk(input, arena, dt);
+    }
+
     fn assert_near(a: Vec3, b: Vec3) {
         assert!(a.distance(b) < 0.002, "{a:?} != {b:?}");
     }
@@ -283,9 +314,10 @@ mod tests {
         let mut forward = HunterState::default();
         let mut diagonal = HunterState::default();
         let mut running = HunterState::default();
-        forward.advance(input(Vec2::Y), &empty_arena(), 1.0);
-        diagonal.advance(input(Vec2::ONE), &empty_arena(), 1.0);
-        running.advance(
+        step(&mut forward, input(Vec2::Y), &empty_arena(), 1.0);
+        step(&mut diagonal, input(Vec2::ONE), &empty_arena(), 1.0);
+        step(
+            &mut running,
             MoveIntent {
                 running: true,
                 ..input(Vec2::Y)
@@ -299,20 +331,19 @@ mod tests {
     }
 
     #[test]
-    fn movement_is_camera_relative_and_release_stops_immediately() {
+    fn strafing_and_backpedaling_keep_facing_and_release_stops_immediately() {
         let mut state = HunterState::default();
-        state.advance(
-            MoveIntent {
-                camera_yaw: std::f32::consts::FRAC_PI_2,
-                ..input(Vec2::Y)
-            },
-            &empty_arena(),
-            1.0,
+        state.begin_step(std::f32::consts::FRAC_PI_2);
+        step(&mut state, input(-Vec2::Y), &empty_arena(), 1.0);
+        assert_near(state.position, START_POSITION + Vec3::X * WALK_SPEED);
+        step(&mut state, input(Vec2::X), &empty_arena(), 1.0);
+        assert_near(
+            state.position,
+            START_POSITION + (Vec3::X - Vec3::Z) * WALK_SPEED,
         );
-        assert_near(state.position, START_POSITION - Vec3::X * WALK_SPEED);
         assert_near(Quat::from_rotation_y(state.yaw) * Vec3::NEG_Z, Vec3::NEG_X);
         let stopped_at = state.position;
-        state.advance(MoveIntent::default(), &empty_arena(), 1.0);
+        step(&mut state, MoveIntent::default(), &empty_arena(), 1.0);
         assert_near(state.position, stopped_at);
         assert_eq!(state.speed, 0.0);
     }
@@ -321,9 +352,14 @@ mod tests {
     fn fixed_time_steps_produce_the_same_free_movement() {
         let mut once = HunterState::default();
         let mut many = HunterState::default();
-        once.advance(input(Vec2::new(0.6, 0.8)), &empty_arena(), 1.0);
+        step(&mut once, input(Vec2::new(0.6, 0.8)), &empty_arena(), 1.0);
         for _ in 0..60 {
-            many.advance(input(Vec2::new(0.6, 0.8)), &empty_arena(), 1.0 / 60.0);
+            step(
+                &mut many,
+                input(Vec2::new(0.6, 0.8)),
+                &empty_arena(),
+                1.0 / 60.0,
+            );
         }
         assert_near(once.position, many.position);
         assert_eq!(many.position.y, 0.0);
@@ -333,7 +369,8 @@ mod tests {
     fn fast_motion_cannot_tunnel_through_monster_or_boundary() {
         let arena = Arena::default();
         let mut state = HunterState::default();
-        state.advance(
+        step(
+            &mut state,
             MoveIntent {
                 running: true,
                 ..input(Vec2::Y)

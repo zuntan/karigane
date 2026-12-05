@@ -1,0 +1,598 @@
+//! Arena, procedural hunter rig, and feedback for the fixed-step state.
+
+use std::f32::consts::FRAC_PI_2;
+
+use bevy::{prelude::*, text::FontSize};
+
+use crate::{
+    combat::{ActionFrame, BLADE_OUTLINE, BLADE_THICKNESS, Combat, FIXED_HZ, Phase, SwingResult},
+    controller::{Controls, ShowHitboxes},
+    locomotion::{
+        ARENA_HALF_SIZE, Arena, CameraRig, HunterState, START_POSITION, TARGET_PARTS,
+        WALL_THICKNESS,
+    },
+};
+
+pub struct PresentationPlugin;
+
+impl Plugin for PresentationPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(Startup, (setup_arena, setup_hunter, setup_hud))
+            .add_systems(
+                Update,
+                (
+                    present_hunter,
+                    follow_hunter,
+                    present_target,
+                    draw_hitboxes,
+                    update_hud,
+                    update_frame_rate,
+                ),
+            );
+    }
+}
+
+#[derive(Component)]
+struct HunterVisual;
+
+#[derive(Component)]
+struct FollowCamera;
+
+#[derive(Component)]
+struct TargetVisual {
+    part: usize,
+    normal: Handle<StandardMaterial>,
+    flash: Handle<StandardMaterial>,
+}
+
+#[derive(Clone, Copy, Component)]
+enum HunterPart {
+    Chest,
+    Head,
+    Hips,
+    UpperArm(f32),
+    Forearm(f32),
+    Hand(f32),
+    Leg(f32),
+    Boot(f32),
+    Axe,
+}
+
+fn setup_arena(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let ground = materials.add(Color::srgb(0.28, 0.33, 0.30));
+    let grid = materials.add(Color::srgb(0.36, 0.41, 0.36));
+    let stone = materials.add(Color::srgb(0.47, 0.47, 0.42));
+    commands.spawn((
+        Name::new("Arena floor"),
+        Mesh3d(
+            meshes.add(
+                Plane3d::default()
+                    .mesh()
+                    .size(ARENA_HALF_SIZE * 2.0, ARENA_HALF_SIZE * 2.0),
+            ),
+        ),
+        MeshMaterial3d(ground),
+    ));
+
+    let grid_line = meshes.add(Cuboid::new(ARENA_HALF_SIZE * 2.0, 0.01, 0.025));
+    for step in -8..=8 {
+        let offset = step as f32 * 2.0;
+        commands.spawn((
+            Mesh3d(grid_line.clone()),
+            MeshMaterial3d(grid.clone()),
+            Transform::from_xyz(0.0, 0.006, offset),
+        ));
+        commands.spawn((
+            Mesh3d(grid_line.clone()),
+            MeshMaterial3d(grid.clone()),
+            Transform::from_xyz(offset, 0.006, 0.0).with_rotation(Quat::from_rotation_y(FRAC_PI_2)),
+        ));
+    }
+
+    let wall = meshes.add(Cuboid::new(ARENA_HALF_SIZE * 2.0, 0.5, WALL_THICKNESS));
+    for (x, z, yaw) in [
+        (0.0, -ARENA_HALF_SIZE, 0.0),
+        (0.0, ARENA_HALF_SIZE, 0.0),
+        (-ARENA_HALF_SIZE, 0.0, FRAC_PI_2),
+        (ARENA_HALF_SIZE, 0.0, FRAC_PI_2),
+    ] {
+        commands.spawn((
+            Name::new("Arena boundary"),
+            Mesh3d(wall.clone()),
+            MeshMaterial3d(stone.clone()),
+            Transform::from_xyz(x, 0.25, z).with_rotation(Quat::from_rotation_y(yaw)),
+        ));
+    }
+
+    let target_metal = materials.add(Color::srgb(0.25, 0.18, 0.13));
+    let target_flash = materials.add(StandardMaterial {
+        base_color: Color::srgb(1.0, 0.70, 0.23),
+        emissive: LinearRgba::rgb(1.7, 0.61, 0.09),
+        ..default()
+    });
+    for (part, volume) in TARGET_PARTS.into_iter().enumerate() {
+        let tint = if part == 0 {
+            Color::srgb(0.61, 0.34, 0.21)
+        } else {
+            Color::srgb(0.76, 0.45, 0.23)
+        };
+        let normal = materials.add(tint);
+        commands
+            .spawn((
+                Name::new("Training dummy"),
+                TargetVisual {
+                    part,
+                    normal: normal.clone(),
+                    flash: target_flash.clone(),
+                },
+                Mesh3d(meshes.add(Cuboid::from_size(volume.size))),
+                MeshMaterial3d(normal),
+                Transform::from_translation(volume.center),
+            ))
+            .with_children(|parent| {
+                for x in [-0.31, 0.31] {
+                    parent.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(
+                            volume.size.x * 0.09,
+                            volume.size.y * 0.13,
+                            volume.size.z + 0.008,
+                        ))),
+                        MeshMaterial3d(target_metal.clone()),
+                        Transform::from_xyz(volume.size.x * x, volume.size.y * 0.44, 0.0),
+                    ));
+                }
+            });
+    }
+
+    commands.spawn((
+        DirectionalLight {
+            illuminance: 12_000.0,
+            ..default()
+        },
+        Transform::from_xyz(5.0, 9.0, 4.0).looking_at(Vec3::ZERO, Vec3::Y),
+    ));
+    commands.spawn((
+        Camera3d::default(),
+        FollowCamera,
+        CameraRig::default().transform(START_POSITION, &Arena::default()),
+    ));
+}
+
+fn setup_hunter(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+) {
+    let armor = materials.add(Color::srgb(0.13, 0.50, 0.48));
+    let cloth = materials.add(Color::srgb(0.12, 0.21, 0.23));
+    let leather = materials.add(Color::srgb(0.29, 0.18, 0.12));
+    let trim = materials.add(Color::srgb(0.74, 0.46, 0.19));
+    let steel = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.77, 0.83, 0.84),
+        metallic: 0.5,
+        perceptual_roughness: 0.44,
+        ..default()
+    });
+    let blade = ConvexPolygon::new(BLADE_OUTLINE).expect("axe blade must be convex");
+    let blade_mesh = meshes.add(Extrusion::new(blade, BLADE_THICKNESS));
+    let shoulder = Mesh3d(meshes.add(Capsule3d::new(0.11, 0.68)));
+    let bracer = Mesh3d(meshes.add(Capsule3d::new(0.087, 0.74)));
+    let gauntlet = Mesh3d(meshes.add(Sphere::new(0.095)));
+    let leg = Mesh3d(meshes.add(Capsule3d::new(0.12, 0.72)));
+    let boot = Mesh3d(meshes.add(Cuboid::new(0.25, 0.18, 0.38)));
+
+    commands
+        .spawn((
+            Name::new("Hunter"),
+            HunterVisual,
+            Transform::from_translation(START_POSITION),
+            Visibility::default(),
+        ))
+        .with_children(|parent| {
+            parent
+                .spawn((
+                    HunterPart::Chest,
+                    Mesh3d(meshes.add(Capsule3d::new(0.33, 0.29))),
+                    MeshMaterial3d(armor.clone()),
+                    Transform::default(),
+                ))
+                .with_children(|chest| {
+                    chest.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(0.39, 0.26, 0.10))),
+                        MeshMaterial3d(trim.clone()),
+                        Transform::from_xyz(0.0, 0.045, -0.27),
+                    ));
+                });
+            parent
+                .spawn((
+                    HunterPart::Head,
+                    Mesh3d(meshes.add(Sphere::new(0.21))),
+                    MeshMaterial3d(armor.clone()),
+                    Transform::default(),
+                ))
+                .with_children(|head| {
+                    head.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(0.30, 0.085, 0.12))),
+                        MeshMaterial3d(cloth.clone()),
+                        Transform::from_xyz(0.0, -0.005, -0.17),
+                    ));
+                    head.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(0.065, 0.085, 0.27))),
+                        MeshMaterial3d(trim.clone()),
+                        Transform::from_xyz(0.0, 0.181, -0.025),
+                    ));
+                });
+            parent.spawn((
+                HunterPart::Hips,
+                Mesh3d(meshes.add(Cuboid::new(0.49, 0.23, 0.34))),
+                MeshMaterial3d(leather.clone()),
+                Transform::default(),
+            ));
+            for side in [-1.0, 1.0] {
+                for (part, mesh, material) in [
+                    (HunterPart::UpperArm(side), shoulder.clone(), armor.clone()),
+                    (HunterPart::Forearm(side), bracer.clone(), leather.clone()),
+                    (HunterPart::Hand(side), gauntlet.clone(), trim.clone()),
+                    (HunterPart::Leg(side), leg.clone(), cloth.clone()),
+                    (HunterPart::Boot(side), boot.clone(), leather.clone()),
+                ] {
+                    parent.spawn((part, mesh, MeshMaterial3d(material), Transform::default()));
+                }
+            }
+            let facing_marker = meshes.add(Triangle3d::new(
+                Vec3::new(-0.16, 0.0, -0.50),
+                Vec3::new(0.16, 0.0, -0.50),
+                Vec3::new(0.0, 0.0, -0.77),
+            ));
+            let facing_material = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.42, 0.86, 0.79),
+                unlit: true,
+                ..default()
+            });
+            parent.spawn((
+                Mesh3d(facing_marker),
+                MeshMaterial3d(facing_material),
+                Transform::from_xyz(0.0, 0.023, 0.0),
+            ));
+            parent
+                .spawn((
+                    Name::new("Two-handed axe"),
+                    HunterPart::Axe,
+                    Transform::default(),
+                    Visibility::default(),
+                ))
+                .with_children(|axe| {
+                    axe.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(0.105, 0.095, 2.02))),
+                        MeshMaterial3d(leather.clone()),
+                        Transform::from_xyz(-0.035, 0.0, -0.83),
+                    ));
+                    axe.spawn((
+                        Mesh3d(blade_mesh),
+                        MeshMaterial3d(steel),
+                        Transform::from_rotation(Quat::from_rotation_x(FRAC_PI_2)),
+                    ));
+                    axe.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(0.23, 0.153, 0.34))),
+                        MeshMaterial3d(trim.clone()),
+                        Transform::from_xyz(-0.046, 0.0, -1.65),
+                    ));
+                    axe.spawn((
+                        Mesh3d(meshes.add(Cuboid::new(0.135, 0.13, 0.12))),
+                        MeshMaterial3d(trim),
+                        Transform::from_xyz(-0.035, 0.0, 0.14),
+                    ));
+                });
+        });
+}
+
+struct HunterPose {
+    hips: Vec3,
+    torso: Quat,
+    axe: Transform,
+    gait: f32,
+}
+
+impl HunterPose {
+    fn new(frame: &ActionFrame, stride: f32) -> Self {
+        let turn = frame.axe.yaw * 0.28;
+        Self {
+            hips: Vec3::new(0.0, 0.78 - 0.24 * frame.crouch, 0.08 * frame.crouch),
+            torso: Quat::from_rotation_y(turn) * Quat::from_rotation_x(-0.10 - 0.23 * frame.crouch),
+            axe: frame.axe.transform(),
+            gait: stride,
+        }
+    }
+
+    fn transform(&self, part: HunterPart) -> Transform {
+        let upper = |local| self.hips + self.torso * local;
+        match part {
+            HunterPart::Chest => {
+                Transform::from_translation(upper(Vec3::Y * 0.38)).with_rotation(self.torso)
+            }
+            HunterPart::Head => {
+                Transform::from_translation(upper(Vec3::Y * 0.86)).with_rotation(self.torso)
+            }
+            HunterPart::Hips => Transform::from_translation(self.hips),
+            HunterPart::Axe => self.axe,
+            HunterPart::Boot(side) => Transform::from_translation(self.foot(side))
+                .with_rotation(Quat::from_rotation_y(side * -0.14)),
+            HunterPart::Leg(side) => limb(
+                self.hips + Vec3::X * (0.16 * side),
+                self.foot(side) + Vec3::Y * 0.06,
+            ),
+            HunterPart::UpperArm(side) => {
+                limb(upper(Vec3::new(0.30 * side, 0.57, 0.0)), self.elbow(side))
+            }
+            HunterPart::Forearm(side) => limb(self.elbow(side), self.hand(side)),
+            HunterPart::Hand(side) => Transform::from_translation(self.hand(side)),
+        }
+    }
+
+    fn hand(&self, side: f32) -> Vec3 {
+        self.axe
+            .transform_point(Vec3::new(-0.035, 0.0, -0.49 - 0.20 * side))
+    }
+
+    fn elbow(&self, side: f32) -> Vec3 {
+        let shoulder = self.hips + self.torso * Vec3::new(0.30 * side, 0.57, 0.0);
+        shoulder.lerp(self.hand(side), 0.48) + self.torso * Vec3::new(0.16 * side, -0.16, 0.05)
+    }
+
+    fn foot(&self, side: f32) -> Vec3 {
+        Vec3::new(
+            0.18 * side,
+            0.09 + (self.gait * side).max(0.0) * 0.25,
+            side * (0.10 - self.gait),
+        )
+    }
+}
+
+fn limb(start: Vec3, end: Vec3) -> Transform {
+    let direction = end - start;
+    Transform::from_translation(start.lerp(end, 0.5))
+        .with_rotation(Quat::from_rotation_arc(
+            Vec3::Y,
+            direction.normalize_or_zero(),
+        ))
+        .with_scale(Vec3::new(1.0, direction.length(), 1.0))
+}
+
+fn present_hunter(
+    time: Res<Time<Fixed>>,
+    render_time: Res<Time>,
+    hunter: Res<HunterState>,
+    combat: Res<Combat>,
+    mut stride: Local<f32>,
+    mut root: Single<&mut Transform, (With<HunterVisual>, Without<HunterPart>)>,
+    mut parts: Query<(&HunterPart, &mut Transform)>,
+) {
+    let alpha = time.overstep_fraction();
+    **root = hunter.visual_transform(alpha);
+    let frame = combat.frame(alpha);
+    let mut gait = 0.0;
+    if frame.phase == Phase::Ready {
+        *stride = (*stride + render_time.delta_secs() * hunter.speed * 2.5) % std::f32::consts::TAU;
+        let amplitude = if hunter.speed > crate::locomotion::WALK_SPEED + 0.01 {
+            0.27
+        } else {
+            0.17
+        };
+        gait = stride.sin() * hunter.speed.min(1.0) * amplitude;
+    }
+    let pose = HunterPose::new(&frame, gait);
+    for (&part, mut transform) in &mut parts {
+        *transform = pose.transform(part);
+    }
+}
+
+fn follow_hunter(
+    time: Res<Time<Fixed>>,
+    hunter: Res<HunterState>,
+    rig: Res<CameraRig>,
+    arena: Res<Arena>,
+    mut camera: Single<&mut Transform, With<FollowCamera>>,
+) {
+    let pose = hunter.visual_transform(time.overstep_fraction());
+    **camera = rig.transform(pose.translation, &arena);
+}
+
+fn present_target(
+    combat: Res<Combat>,
+    mut targets: Query<(&TargetVisual, &mut MeshMaterial3d<StandardMaterial>)>,
+) {
+    for (target, mut material) in &mut targets {
+        let desired = if combat.flashing(target.part) {
+            &target.flash
+        } else {
+            &target.normal
+        };
+        if &material.0 != desired {
+            material.0 = desired.clone();
+        }
+    }
+}
+
+fn draw_hitboxes(
+    time: Res<Time<Fixed>>,
+    hunter: Res<HunterState>,
+    combat: Res<Combat>,
+    enabled: Res<ShowHitboxes>,
+    mut gizmos: Gizmos,
+) {
+    if !enabled.0 {
+        return;
+    }
+    let alpha = time.overstep_fraction();
+    let body = hunter.visual_transform(alpha);
+    let frame = combat.frame(alpha);
+    let color = if frame.phase == Phase::Swing {
+        Color::srgb(0.48, 1.0, 0.62)
+    } else {
+        Color::srgb(1.0, 0.66, 0.30)
+    };
+    let layer = |height| {
+        frame
+            .axe
+            .blade_vertices(height)
+            .map(|point| body.transform_point(point))
+    };
+    let top = layer(BLADE_THICKNESS * 0.5 + 0.005);
+    let bottom = layer(-BLADE_THICKNESS * 0.5 - 0.005);
+    for i in 0..top.len() {
+        let next = (i + 1) % top.len();
+        gizmos.line(top[i], top[next], color);
+        gizmos.line(bottom[i], bottom[next], color);
+        gizmos.line(top[i], bottom[i], color);
+    }
+    for target in TARGET_PARTS {
+        gizmos.cube(
+            Transform::from_translation(target.center).with_scale(target.size + Vec3::splat(0.012)),
+            Color::srgb(0.40, 0.85, 0.95),
+        );
+    }
+}
+
+#[derive(Component)]
+struct CombatHud;
+
+#[derive(Component)]
+struct PerformanceHud;
+
+fn setup_hud(mut commands: Commands) {
+    let panel = |top, left, bottom, right| Node {
+        position_type: PositionType::Absolute,
+        top,
+        left,
+        bottom,
+        right,
+        padding: UiRect::axes(px(14), px(10)),
+        ..default()
+    };
+    let background = BackgroundColor(Color::srgba(0.035, 0.05, 0.06, 0.90));
+    let font = |size| TextFont {
+        font_size: FontSize::Px(size),
+        ..default()
+    };
+    commands.spawn((
+        Text::new("WASD  Move     Shift  Run\nLeft click  Axe sweep     Space  Dodge step\nRight drag  Turn     Arrows  Look     Wheel  Zoom\nF1  Hitboxes     R  Reset     Esc  Quit"),
+        font(17.0),
+        TextColor(Color::srgb(0.91, 0.96, 0.94)),
+        background,
+        panel(px(16), px(16), Val::Auto, Val::Auto),
+    ));
+    commands.spawn((
+        CombatHud,
+        Text::default(),
+        font(20.0),
+        TextColor(Color::WHITE),
+        background,
+        panel(Val::Auto, px(16), px(16), Val::Auto),
+    ));
+    commands.spawn((
+        PerformanceHud,
+        Text::default(),
+        font(16.0),
+        TextColor(Color::srgb(0.80, 0.86, 0.85)),
+        background,
+        panel(Val::Auto, Val::Auto, px(16), px(16)),
+    ));
+}
+
+#[derive(Default)]
+struct FrameRate {
+    elapsed: f32,
+    frames: u32,
+}
+
+fn update_hud(
+    fixed: Res<Time<Fixed>>,
+    hunter: Res<HunterState>,
+    combat: Res<Combat>,
+    input: Res<Controls>,
+    enabled: Res<ShowHitboxes>,
+    mut status: Single<(&mut Text, &mut TextColor), With<CombatHud>>,
+) {
+    let frame = combat.frame(fixed.overstep_fraction());
+    let label = match frame.phase {
+        Phase::Ready if hunter.speed < 0.05 => "READY",
+        Phase::Ready if input.movement.running => "RUN",
+        Phase::Ready => "WALK",
+        Phase::Windup => "WINDUP",
+        Phase::Swing => "SWING",
+        Phase::Recovery => "RECOVERY",
+        Phase::Dodge => "DODGE",
+    };
+    let result = match combat.last_swing {
+        Some(SwingResult::Hit) => "   |   LAST  HIT",
+        Some(SwingResult::Miss) => "   |   LAST  MISS",
+        None => "",
+    };
+    let mut line = format!("{label}   |   HITS  {}{result}", combat.hits);
+    if enabled.0 && frame.phase != Phase::Ready {
+        let window = if frame.phase == Phase::Swing {
+            "ACTIVE"
+        } else {
+            "INACTIVE"
+        };
+        line.push_str(&format!(
+            "\n{window}  {:.2} s",
+            frame.ticks_left / FIXED_HZ as f32
+        ));
+    }
+    if status.0.0 != line {
+        status.0.0 = line;
+        status.1.0 = if frame.phase == Phase::Swing {
+            Color::srgb(0.59, 1.0, 0.72)
+        } else {
+            Color::WHITE
+        };
+    }
+}
+
+fn update_frame_rate(
+    real: Res<Time<Real>>,
+    mut rate: Local<FrameRate>,
+    mut fps: Single<&mut Text, With<PerformanceHud>>,
+) {
+    rate.elapsed += real.delta_secs();
+    rate.frames += 1;
+    if rate.elapsed >= 0.25 {
+        let seconds = rate.elapsed / rate.frames as f32;
+        fps.0 = format!("{:.0} FPS  /  {:.1} ms", seconds.recip(), seconds * 1000.0);
+        *rate = FrameRate::default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::time::TimePlugin;
+
+    #[test]
+    fn procedural_scene_updates_without_a_render_device() {
+        let mut app = App::new();
+        app.add_plugins(TimePlugin)
+            .init_resource::<Assets<Mesh>>()
+            .init_resource::<Assets<StandardMaterial>>()
+            .init_resource::<HunterState>()
+            .init_resource::<Combat>()
+            .init_resource::<Arena>()
+            .init_resource::<CameraRig>()
+            .add_systems(Startup, (setup_arena, setup_hunter))
+            .add_systems(Update, (present_hunter, follow_hunter, present_target));
+        app.update();
+        let world = app.world_mut();
+        let mut parts = world.query::<(&HunterPart, &Transform)>();
+        assert_eq!(parts.iter(world).count(), 14);
+        assert!(
+            parts
+                .iter(world)
+                .all(|(_, pose)| pose.translation.is_finite() && pose.rotation.is_finite())
+        );
+    }
+}
