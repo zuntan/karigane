@@ -43,7 +43,7 @@ impl CameraObstruction {
         let local_origin = inverse * (origin - self.pose.translation);
         Obstacle::new(-self.half_size.xz(), self.half_size.xz())
             .with_height(-self.half_size.y, self.half_size.y)
-            .camera_hit(local_origin, inverse * delta)
+            .camera_hit(local_origin, inverse * delta, 0.035)
     }
 }
 
@@ -79,8 +79,8 @@ impl Obstacle {
         )
     }
 
-    fn camera_hit(self, origin: Vec3, delta: Vec3) -> Option<f32> {
-        let padding = Vec3::splat(0.15);
+    fn camera_hit(self, origin: Vec3, delta: Vec3, padding: f32) -> Option<f32> {
+        let padding = Vec3::splat(padding);
         let min = Vec3::new(self.min.x, self.bottom, self.min.y) - padding;
         let max = Vec3::new(self.max.x, self.top, self.max.y) + padding;
         let mut enter: f32 = 0.0;
@@ -284,7 +284,7 @@ impl CameraRig {
         &self,
         hunter_position: Vec3,
         arena: &Arena,
-        actor: Option<CameraObstruction>,
+        actors: impl IntoIterator<Item = CameraObstruction>,
     ) -> Transform {
         let target = hunter_position + Vec3::Y * 1.1;
         let horizontal = self.distance * self.pitch.cos();
@@ -305,8 +305,12 @@ impl CameraRig {
         let fraction = arena
             .obstacles
             .iter()
-            .filter_map(|obstacle| obstacle.camera_hit(target, boom))
-            .chain(actor.and_then(|obstacle| obstacle.hit(target, boom)))
+            .filter_map(|obstacle| obstacle.camera_hit(target, boom, 0.15))
+            .chain(
+                actors
+                    .into_iter()
+                    .filter_map(|obstacle| obstacle.hit(target, boom)),
+            )
             .min_by(f32::total_cmp)
             .unwrap_or(1.0);
         Transform::from_translation(target + boom * fraction).looking_at(target, Vec3::Y)

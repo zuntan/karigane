@@ -4,7 +4,7 @@ use bevy::prelude::*;
 
 use crate::{
     controller::ShowHitboxes,
-    monster::{Monster, MonsterPhase, Part},
+    monster::{HitZone, Monster, MonsterPhase, Part},
 };
 
 #[derive(Component)]
@@ -16,6 +16,8 @@ pub(crate) struct MonsterMesh {
     normal: Handle<StandardMaterial>,
     flash: Handle<StandardMaterial>,
     threat: Handle<StandardMaterial>,
+    broken: Handle<StandardMaterial>,
+    break_flash: Handle<StandardMaterial>,
 }
 
 pub fn setup_monster(
@@ -26,6 +28,8 @@ pub fn setup_monster(
     let coat = materials.add(Color::srgb(0.47, 0.27, 0.16));
     let dark = materials.add(Color::srgb(0.28, 0.16, 0.13));
     let muzzle = materials.add(Color::srgb(0.66, 0.46, 0.27));
+    let right_foreleg = materials.add(Color::srgb(0.60, 0.42, 0.34));
+    let broken = materials.add(Color::srgb(0.38, 0.31, 0.48));
     let ear_inner = materials.add(Color::srgb(0.77, 0.58, 0.35));
     let eye = materials.add(StandardMaterial {
         base_color: Color::srgb(0.95, 0.81, 0.41),
@@ -40,6 +44,11 @@ pub fn setup_monster(
     let threat = materials.add(StandardMaterial {
         base_color: Color::srgb(0.80, 0.28, 0.12),
         emissive: LinearRgba::rgb(0.50, 0.06, 0.018),
+        ..default()
+    });
+    let break_flash = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.66, 0.94),
+        emissive: LinearRgba::rgb(0.45, 0.25, 0.82),
         ..default()
     });
     let ears = meshes.add(Cuboid::new(0.19, 0.23, 0.17));
@@ -58,6 +67,7 @@ pub fn setup_monster(
             for part in Part::CONTACT_ORDER {
                 let material = match part {
                     Part::Muzzle => &muzzle,
+                    Part::RightForeleg => &right_foreleg,
                     Part::Chest | Part::Rump | Part::Head => &coat,
                     _ => &dark,
                 };
@@ -67,6 +77,8 @@ pub fn setup_monster(
                         normal: material.clone(),
                         flash: flash.clone(),
                         threat: threat.clone(),
+                        broken: broken.clone(),
+                        break_flash: break_flash.clone(),
                     },
                     Mesh3d(meshes.add(Cuboid::from_size(part.size()))),
                     MeshMaterial3d(material.clone()),
@@ -120,7 +132,13 @@ pub fn present_monster(
     let phase = monster.phase(alpha);
     for (mesh, mut transform, mut material) in &mut parts {
         transform.translation = monster.part_local(mesh.part, alpha);
-        let tint = if monster.flashing(mesh.part) {
+        let tint = if mesh.part == Part::RightForeleg && monster.foreleg_broken() {
+            if monster.flashing(mesh.part) {
+                &mesh.break_flash
+            } else {
+                &mesh.broken
+            }
+        } else if monster.flashing(mesh.part) {
             &mesh.flash
         } else if matches!(phase, MonsterPhase::Tell | MonsterPhase::Bite)
             && matches!(mesh.part, Part::Head | Part::Muzzle)
@@ -153,7 +171,12 @@ pub fn draw_monster_hitboxes(
         let tint = if part == Part::Muzzle && monster.phase(alpha) == MonsterPhase::Bite {
             Color::srgb(1.0, 0.41, 0.27)
         } else {
-            Color::srgb(0.39, 0.85, 0.92)
+            match part.zone() {
+                HitZone::Head => Color::srgb(1.0, 0.77, 0.28),
+                HitZone::RightForeleg if monster.foreleg_broken() => Color::srgb(0.86, 0.63, 1.0),
+                HitZone::RightForeleg => Color::srgb(0.59, 0.69, 1.0),
+                HitZone::Body => Color::srgb(0.39, 0.85, 0.92),
+            }
         };
         gizmos.cube(pose, tint);
     }

@@ -11,7 +11,7 @@ use crate::{
     },
     controller::{Controls, ShowHitboxes},
     locomotion::{ARENA_HALF_SIZE, Arena, CameraRig, HunterState, START_POSITION, WALL_THICKNESS},
-    monster::{MONSTER_HP, Monster, MonsterPhase},
+    monster::{MONSTER_HP, Monster, MonsterPhase, RIGHT_FORELEG_HP},
     monster_view::{draw_monster_hitboxes, present_monster, setup_monster},
 };
 
@@ -365,7 +365,7 @@ fn follow_hunter(
     **camera = rig.transform(
         pose.translation,
         &arena,
-        Some(monster.camera_obstacle(time.overstep_fraction())),
+        monster.camera_obstacles(time.overstep_fraction()),
     );
 }
 
@@ -413,6 +413,7 @@ struct PerformanceHud;
 enum HealthOwner {
     Hunter,
     Monster,
+    RightForeleg,
 }
 
 fn setup_hud(mut commands: Commands) {
@@ -467,6 +468,7 @@ fn setup_hud(mut commands: Commands) {
             for (owner, tint) in [
                 (HealthOwner::Hunter, Color::srgb(0.35, 0.78, 0.66)),
                 (HealthOwner::Monster, Color::srgb(0.88, 0.49, 0.25)),
+                (HealthOwner::RightForeleg, Color::srgb(0.58, 0.64, 0.91)),
             ] {
                 parent.spawn((owner, Text::default(), font(16.0), TextColor(Color::WHITE)));
                 parent
@@ -522,9 +524,16 @@ fn update_hud(
         Phase::Down => "HUNTER DOWN",
     };
     let result = match combat.last_swing {
-        Some(SwingResult::Hit) => "   |   LAST  HIT",
-        Some(SwingResult::Miss) => "   |   LAST  MISS",
-        None => "",
+        Some(SwingResult::Hit) => monster.last_impact.map_or_else(String::new, |impact| {
+            let zone = impact.zone.name();
+            if impact.broke_foreleg {
+                format!("   |   {zone} BROKEN")
+            } else {
+                format!("   |   {zone}  {} DMG", impact.damage)
+            }
+        }),
+        Some(SwingResult::Miss) => "   |   LAST  MISS".into(),
+        None => String::new(),
     };
     let mut line = match fight_status(&combat, &monster) {
         FightStatus::Fighting => format!("{label}   |   HITS  {}{result}", combat.hits),
@@ -568,6 +577,7 @@ fn update_health(
         MonsterPhase::Tell => ("WINDUP", Color::srgb(1.0, 0.70, 0.33)),
         MonsterPhase::Bite => ("BITE", Color::srgb(1.0, 0.47, 0.39)),
         MonsterPhase::Recovery => ("RECOVERY", Color::WHITE),
+        MonsterPhase::Stagger => ("STAGGER", Color::srgb(0.79, 0.70, 1.0)),
         MonsterPhase::Down => ("DOWN", Color::srgb(0.69, 0.74, 0.72)),
     };
     for (owner, mut text, mut tint) in &mut labels {
@@ -577,6 +587,17 @@ fn update_health(
                 format!("MONSTER  {} / {MONSTER_HP}\n{phase}", monster.hp),
                 color,
             ),
+            HealthOwner::RightForeleg => {
+                let (label, tint) = if monster.foreleg_broken() {
+                    ("R. FORELEG  BROKEN".into(), Color::srgb(0.78, 0.70, 0.94))
+                } else {
+                    (
+                        format!("R. FORELEG  {} / {RIGHT_FORELEG_HP}", monster.foreleg_hp),
+                        Color::WHITE,
+                    )
+                };
+                (label, tint)
+            }
         };
         if text.0 != line {
             text.0 = line;
@@ -589,6 +610,7 @@ fn update_health(
         let ratio = match owner {
             HealthOwner::Hunter => combat.hp as f32 / HUNTER_HP as f32,
             HealthOwner::Monster => monster.hp as f32 / MONSTER_HP as f32,
+            HealthOwner::RightForeleg => monster.foreleg_hp as f32 / RIGHT_FORELEG_HP as f32,
         };
         let width = percent(ratio * 100.0);
         if bar.width != width {

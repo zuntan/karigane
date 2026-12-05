@@ -448,7 +448,7 @@ mod tests {
             ..default()
         };
         let mut monster = Monster::default();
-        monster.place_for_test(Vec3::ZERO, PI, 200);
+        monster.place_for_drill(Vec3::ZERO, PI, 200);
         (hunter, Combat::default(), monster)
     }
 
@@ -762,5 +762,84 @@ mod tests {
             DT,
         );
         assert_eq!((hunter.position, monster.position()), stopped);
+    }
+
+    #[test]
+    fn same_tick_bite_still_connects_when_the_axe_breaks_the_leg_and_kills_the_monster() {
+        let position = Vec3::new(-0.50_f32, 0.0, -2.30_f32);
+        let yaw = position.x.atan2(position.z);
+        let mut hunter = HunterState {
+            position,
+            previous_position: position,
+            yaw,
+            previous_yaw: yaw,
+            ..default()
+        };
+        let mut combat = Combat {
+            hp: BITE_DAMAGE,
+            ..default()
+        };
+        let mut monster = Monster::default();
+        monster.place_for_drill(Vec3::ZERO, 0.0, 0);
+        monster.hurt(Part::RightForeleg, AXE_DAMAGE);
+        monster.hurt(Part::RightForeleg, AXE_DAMAGE);
+        monster.hp = AXE_DAMAGE;
+        let arena = Arena::default();
+        for tick in 0..36 {
+            let request = (tick == 8).then_some(ActionRequest::Attack);
+            advance_encounter(
+                &mut hunter,
+                &mut combat,
+                &mut monster,
+                &arena,
+                ActionIntent {
+                    request,
+                    ..default()
+                },
+                DT,
+            );
+        }
+        assert_eq!(combat.hp, BITE_DAMAGE);
+        assert_eq!(monster.hp, AXE_DAMAGE);
+        assert!(!monster.foreleg_broken());
+        advance_encounter(
+            &mut hunter,
+            &mut combat,
+            &mut monster,
+            &arena,
+            ActionIntent::default(),
+            DT,
+        );
+        assert_eq!(combat.hp, 0);
+        assert_eq!(monster.hp, 0);
+        assert_eq!(combat.hits, 1);
+        assert!(monster.last_impact.unwrap().broke_foreleg);
+        assert_eq!(fight_status(&combat, &monster), FightStatus::Defeat);
+    }
+
+    #[test]
+    fn first_contact_precedes_part_priority_and_ties_choose_the_declared_order() {
+        let hunter = HunterState {
+            position: Vec3::ZERO,
+            previous_position: Vec3::ZERO,
+            ..default()
+        };
+        let before = WINDUP + 5;
+        let early = fixture_box(blade(before as f32 + 0.21)[1]);
+        let late = fixture_box(blade(before as f32 + 0.79)[1]);
+        assert_eq!(
+            swept_hit(
+                &hunter,
+                before,
+                before + 1,
+                &[(Part::Head, late), (Part::Chest, early)]
+            ),
+            Some(Part::Chest)
+        );
+        let parts = Part::CONTACT_ORDER.map(|part| (part, early));
+        assert_eq!(
+            swept_hit(&hunter, before, before + 1, &parts),
+            Some(Part::Muzzle)
+        );
     }
 }

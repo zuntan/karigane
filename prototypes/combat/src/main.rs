@@ -27,8 +27,13 @@ fn main() -> AppExit {
         .add_plugins((ControllerPlugin, PresentationPlugin))
         .add_systems(Update, quit_on_escape);
 
-    if std::env::args().any(|arg| arg == "--smoke-test") {
-        app.add_plugins(smoke::SmokeTestPlugin);
+    for argument in std::env::args().skip(1) {
+        match argument.as_str() {
+            "--smoke-test" => app.add_plugins(smoke::SmokeTestPlugin::Fight),
+            "--parts-smoke-test" => app.add_plugins(smoke::SmokeTestPlugin::Parts),
+            _ => continue,
+        };
+        break;
     }
 
     app.run()

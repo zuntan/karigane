@@ -8,14 +8,18 @@ use crate::locomotion::{Arena, CameraObstruction, GroundCircle, HUNTER_RADIUS, H
 
 pub const MONSTER_HP: u16 = 300;
 pub const BITE_DAMAGE: u16 = 20;
+pub const RIGHT_FORELEG_HP: u16 = 60;
 const BODY_RADIUS: f32 = 1.78;
 const APPROACH_SPEED: f32 = 2.15;
 const ATTACK_DISTANCE: f32 = 3.15;
 const TELL: u32 = 36;
 const BITE_END: u32 = 54;
 const ATTACK_END: u32 = 114;
+const BROKEN_ATTACK_END: u32 = 132;
 const HIT_FLASH: u32 = 26;
 const LUNGE_DISTANCE: f32 = 1.80;
+const BROKEN_LUNGE_DISTANCE: f32 = 1.10;
+const STAGGER_TICKS: u32 = 22;
 const WAIT_TICKS: u32 = 18;
 const START_POSITION: Vec3 = Vec3::new(0.0, 0.0, -2.55);
 
@@ -32,6 +36,30 @@ pub enum Part {
     Tail,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HitZone {
+    Head,
+    RightForeleg,
+    Body,
+}
+
+impl HitZone {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Head => "HEAD",
+            Self::RightForeleg => "R. FORELEG",
+            Self::Body => "BODY",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Impact {
+    pub zone: HitZone,
+    pub damage: u16,
+    pub broke_foreleg: bool,
+}
+
 impl Part {
     // When two parts are touched in the same sweep subdivision, favor the distinct
     // outward parts in this order before the larger torso volumes.
@@ -46,6 +74,14 @@ impl Part {
         Self::LeftHindleg,
         Self::Tail,
     ];
+
+    pub fn zone(self) -> HitZone {
+        match self {
+            Self::Muzzle | Self::Head => HitZone::Head,
+            Self::RightForeleg => HitZone::RightForeleg,
+            _ => HitZone::Body,
+        }
+    }
 
     pub const fn center(self) -> Vec3 {
         match self {
@@ -89,6 +125,7 @@ pub enum MonsterPhase {
     Tell,
     Bite,
     Recovery,
+    Stagger,
     Down,
 }
 
@@ -98,6 +135,8 @@ struct Pose {
     stride: f32,
     coil: f32,
     jaw: f32,
+    foreleg_broken: bool,
+    stumble: f32,
     down: bool,
 }
 
@@ -109,6 +148,8 @@ impl Default for Pose {
             stride: 0.0,
             coil: 0.0,
             jaw: 0.0,
+            foreleg_broken: false,
+            stumble: 0.0,
             down: false,
         }
     }
@@ -128,6 +169,19 @@ impl Pose {
             Part::Chest | Part::Rump => center.y -= self.coil * 0.10,
             Part::Tail => center.x += self.stride * 0.75,
             _ => {}
+        }
+        if self.foreleg_broken {
+            match part {
+                Part::RightForeleg => {
+                    center.y += 0.12;
+                    center.z += 0.17 - foot * 0.65;
+                }
+                Part::Chest | Part::Head | Part::Muzzle => {
+                    center.x += 0.05 + 0.11 * self.stumble;
+                    center.y -= 0.06 + 0.34 * self.stumble;
+                }
+                _ => {}
+            }
         }
         if self.down {
             center.y *= 0.32;
@@ -175,6 +229,8 @@ impl MovingBox {
 #[derive(Resource)]
 pub struct Monster {
     pub hp: u16,
+    pub foreleg_hp: u16,
+    pub last_impact: Option<Impact>,
     previous_pose: Pose,
     pose: Pose,
     yaw: f32,
@@ -183,6 +239,7 @@ pub struct Monster {
     tried_bite: bool,
     bite_window: bool,
     wait: u32,
+    stagger: u32,
     flash: Option<(Part, u32)>,
 }
 
@@ -190,6 +247,8 @@ impl Default for Monster {
     fn default() -> Self {
         Self {
             hp: MONSTER_HP,
+            foreleg_hp: RIGHT_FORELEG_HP,
+            last_impact: None,
             previous_pose: Pose::default(),
             pose: Pose::default(),
             yaw: PI,
@@ -198,14 +257,14 @@ impl Default for Monster {
             tried_bite: false,
             bite_window: false,
             wait: WAIT_TICKS,
+            stagger: 0,
             flash: None,
         }
     }
 }
 
 impl Monster {
-    #[cfg(test)]
-    pub fn place_for_test(&mut self, position: Vec3, yaw: f32, wait: u32) {
+    pub fn place_for_drill(&mut self, position: Vec3, yaw: f32, wait: u32) {
         self.pose.root =
             Transform::from_translation(position).with_rotation(Quat::from_rotation_y(yaw));
         self.previous_pose = self.pose;
@@ -255,14 +314,18 @@ impl Monster {
         }
     }
 
-    pub fn camera_obstacle(&self, alpha: f32) -> CameraObstruction {
-        let mut pose = self.transform(alpha);
-        let height = if self.hp == 0 { 0.85 } else { 1.58 };
-        pose.translation.y += height * 0.5;
-        CameraObstruction {
-            pose,
-            half_size: Vec3::new(0.67, height * 0.5, 1.51),
-        }
+    pub fn camera_obstacles(&self, alpha: f32) -> [CameraObstruction; Part::CONTACT_ORDER.len()] {
+        Part::CONTACT_ORDER.map(|part| {
+            let volume = self.volume(part);
+            CameraObstruction {
+                pose: volume.transform_at(alpha),
+                half_size: volume.half_size,
+            }
+        })
+    }
+
+    pub fn foreleg_broken(&self) -> bool {
+        self.foreleg_hp == 0
     }
 
     fn freeze(&mut self) {
@@ -281,20 +344,36 @@ impl Monster {
         self.update_flash();
         self.wait = 1;
         self.attack_tick = None;
+        self.pose.down = self.hp == 0;
+        self.pose.foreleg_broken = self.foreleg_broken();
         self.pose.stride = 0.0;
         self.pose.coil = 0.0;
         self.pose.jaw = 0.0;
+        self.stagger = 0;
+        self.pose.stumble = 0.0;
     }
 
     pub fn advance(&mut self, arena: &Arena, hunter: &HunterState, dt: f32) {
         self.freeze();
         self.update_flash();
+        if self.stagger > 0 {
+            // Reactions take effect after the completed movement and contact pose.
+            // The last tick is still available to interpolate for rendering.
+            self.pose.foreleg_broken = true;
+            self.pose.stride = 0.0;
+            self.pose.coil = 0.0;
+            self.pose.jaw = 0.0;
+            self.pose.stumble = smooth(self.stagger as f32 / STAGGER_TICKS as f32);
+            self.stagger -= 1;
+            return;
+        }
+        self.pose.stumble = 0.0;
         if self.wait > 0 {
             self.wait -= 1;
             return;
         }
         let delta = hunter.position - self.position();
-        if self.attack_tick == Some(ATTACK_END) {
+        if self.attack_tick == Some(self.attack_end()) {
             self.attack_tick = None;
         }
         if self.attack_tick.is_none() && delta.length_squared() <= ATTACK_DISTANCE * ATTACK_DISTANCE
@@ -307,7 +386,7 @@ impl Monster {
                 self.aim(delta, 4.4 * dt);
             }
             self.bite_window = (TELL..BITE_END).contains(&tick);
-            let travel = Self::lunge(tick + 1) - Self::lunge(tick);
+            let travel = self.lunge(tick + 1) - self.lunge(tick);
             self.attack_tick = Some(tick + 1);
             self.pose.coil = if tick < TELL {
                 smooth((tick + 1) as f32 / TELL as f32)
@@ -355,13 +434,29 @@ impl Monster {
         }
     }
 
-    fn lunge(tick: u32) -> f32 {
-        LUNGE_DISTANCE * smooth((tick as f32 - TELL as f32) / (BITE_END - TELL) as f32)
+    fn attack_end(&self) -> u32 {
+        if self.foreleg_broken() {
+            BROKEN_ATTACK_END
+        } else {
+            ATTACK_END
+        }
+    }
+
+    fn lunge(&self, tick: u32) -> f32 {
+        let distance = if self.foreleg_broken() {
+            BROKEN_LUNGE_DISTANCE
+        } else {
+            LUNGE_DISTANCE
+        };
+        distance * smooth((tick as f32 - TELL as f32) / (BITE_END - TELL) as f32)
     }
 
     pub fn phase(&self, alpha: f32) -> MonsterPhase {
         if self.hp == 0 {
             return MonsterPhase::Down;
+        }
+        if self.stagger > 0 {
+            return MonsterPhase::Stagger;
         }
         if self.wait > 0 {
             return MonsterPhase::Waiting;
@@ -411,14 +506,29 @@ impl Monster {
     }
 
     pub fn hurt(&mut self, part: Part, damage: u16) {
+        let zone = part.zone();
+        let damage = if zone == HitZone::Head {
+            damage.saturating_add(damage / 2)
+        } else {
+            damage
+        };
+        let mut broke_foreleg = false;
+        if zone == HitZone::RightForeleg && !self.foreleg_broken() {
+            self.foreleg_hp = self.foreleg_hp.saturating_sub(damage);
+            if self.foreleg_broken() {
+                broke_foreleg = true;
+                self.attack_tick = None;
+                self.bite_window = false;
+                self.stagger = STAGGER_TICKS;
+            }
+        }
+        self.last_impact = Some(Impact {
+            zone,
+            damage,
+            broke_foreleg,
+        });
         self.hp = self.hp.saturating_sub(damage);
         self.flash = Some((part, HIT_FLASH));
-        if self.hp == 0 {
-            self.pose.down = true;
-            self.pose.jaw = 0.0;
-            self.pose.coil = 0.0;
-            self.pose.stride = 0.0;
-        }
     }
 
     pub fn flashing(&self, part: Part) -> bool {
@@ -453,7 +563,7 @@ mod tests {
     fn bite_tracks_through_the_tell_and_commits_to_its_lunge_heading() {
         let arena = Arena::default();
         let mut monster = Monster::default();
-        monster.place_for_test(Vec3::ZERO, PI, 0);
+        monster.place_for_drill(Vec3::ZERO, PI, 0);
         let mut hunter = still_hunter(Vec3::new(0.62, 0.0, 2.90));
         for _ in 0..TELL {
             monster.advance(&arena, &hunter, DT);
@@ -479,7 +589,7 @@ mod tests {
     fn one_bite_can_hit_once_and_monster_stops_short_of_the_hunter() {
         let arena = Arena::default();
         let mut monster = Monster::default();
-        monster.place_for_test(Vec3::ZERO, PI, 0);
+        monster.place_for_drill(Vec3::ZERO, PI, 0);
         let hunter = still_hunter(Vec3::Z * 2.70);
         let mut hits = 0;
         for _ in 0..ATTACK_END {
@@ -497,7 +607,7 @@ mod tests {
     fn lunge_cannot_cross_the_arena_boundary_with_the_hunter_off_to_the_side() {
         let arena = Arena::default();
         let mut monster = Monster::default();
-        monster.place_for_test(Vec3::new(0.0, 0.0, 13.0), PI, 0);
+        monster.place_for_drill(Vec3::new(0.0, 0.0, 13.0), PI, 0);
         let target = still_hunter(Vec3::new(0.0, 0.0, 15.4));
         for _ in 0..TELL {
             monster.advance(&arena, &target, DT);
@@ -509,5 +619,124 @@ mod tests {
         let limit = ARENA_HALF_SIZE - WALL_THICKNESS * 0.5 - BODY_RADIUS;
         assert!(monster.position().z <= limit && monster.position().z > limit - 0.003);
         assert!(!monster.bite_hits(&sideways));
+    }
+
+    #[test]
+    fn head_and_muzzle_share_the_weakness_and_foreleg_breaks_once() {
+        let mut monster = Monster::default();
+        let hunter = still_hunter(Vec3::Z * 5.0);
+        let arena = Arena::default();
+        for part in [Part::Head, Part::Muzzle] {
+            let before = monster.hp;
+            monster.hurt(part, 20);
+            assert_eq!(monster.hp, before - 30);
+            assert_eq!(monster.foreleg_hp, RIGHT_FORELEG_HP);
+            assert_eq!(monster.last_impact.unwrap().zone, HitZone::Head);
+        }
+        monster.hurt(Part::LeftForeleg, 20);
+        assert_eq!(monster.foreleg_hp, RIGHT_FORELEG_HP);
+        for health in [40, 20, 0] {
+            let before = monster.hp;
+            monster.hurt(Part::RightForeleg, 20);
+            assert_eq!(monster.foreleg_hp, health);
+            assert_eq!(monster.hp, before - 20);
+            assert_eq!(monster.last_impact.unwrap().broke_foreleg, health == 0);
+        }
+        assert_eq!(monster.phase(1.0), MonsterPhase::Stagger);
+        for _ in 0..STAGGER_TICKS {
+            monster.advance(&arena, &hunter, DT);
+        }
+        assert_ne!(monster.phase(1.0), MonsterPhase::Stagger);
+        let before = monster.hp;
+        monster.hurt(Part::RightForeleg, 20);
+        assert_eq!(monster.hp, before - 20);
+        assert!(!monster.last_impact.unwrap().broke_foreleg);
+        assert_ne!(monster.phase(1.0), MonsterPhase::Stagger);
+    }
+
+    #[test]
+    fn breaking_the_foreleg_preserves_the_contact_pose_then_updates_model_hitbox_and_camera_together()
+     {
+        let arena = Arena::default();
+        let hunter = still_hunter(Vec3::Z * 2.7);
+        let mut monster = Monster::default();
+        monster.place_for_drill(Vec3::ZERO, PI, 0);
+        for _ in 0..TELL + 7 {
+            monster.advance(&arena, &hunter, DT);
+        }
+        let old_leg = monster.volume(Part::RightForeleg);
+        let old_head = monster.volume(Part::Head);
+        assert_ne!(old_leg.previous_root.translation, old_leg.root.translation);
+        monster.hurt(Part::RightForeleg, 60);
+        assert!(monster.foreleg_broken());
+        for alpha in [0.0, 0.45, 1.0] {
+            assert_eq!(
+                monster.volume(Part::RightForeleg).transform_at(alpha),
+                old_leg.transform_at(alpha)
+            );
+            assert_eq!(
+                monster.volume(Part::Head).transform_at(alpha),
+                old_head.transform_at(alpha)
+            );
+        }
+        monster.advance(&arena, &hunter, DT);
+        let new_leg = monster.volume(Part::RightForeleg);
+        let new_head = monster.volume(Part::Head);
+        assert_eq!(new_leg.transform_at(0.0), old_leg.transform_at(1.0));
+        assert_eq!(new_head.transform_at(0.0), old_head.transform_at(1.0));
+        assert!(
+            new_leg.transform_at(1.0).translation.y
+                > old_leg.transform_at(1.0).translation.y + 0.10
+        );
+        assert!(
+            new_head.transform_at(1.0).translation.y
+                < old_head.transform_at(1.0).translation.y - 0.25
+        );
+        for alpha in [0.0, 0.25, 0.70, 1.0] {
+            for (part, camera) in Part::CONTACT_ORDER
+                .into_iter()
+                .zip(monster.camera_obstacles(alpha))
+            {
+                let model_center = monster
+                    .transform(alpha)
+                    .transform_point(monster.part_local(part, alpha));
+                let hitbox = monster.volume(part).transform_at(alpha);
+                assert!(hitbox.translation.distance(model_center) < 0.00001);
+                assert_eq!(camera.pose, hitbox);
+                assert_eq!(camera.half_size, part.size() * 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn the_first_lunge_after_the_break_is_shorter_and_has_a_longer_recovery() {
+        let arena = Arena::default();
+        let target = still_hunter(Vec3::Z * 3.0);
+        let sideways = still_hunter(Vec3::new(-4.0, 0.0, 3.0));
+        for broken in [false, true] {
+            let mut monster = Monster::default();
+            monster.place_for_drill(Vec3::ZERO, PI, 0);
+            if broken {
+                monster.hurt(Part::RightForeleg, RIGHT_FORELEG_HP);
+                for _ in 0..STAGGER_TICKS {
+                    monster.advance(&arena, &target, DT);
+                }
+            }
+            for _ in 0..TELL {
+                monster.advance(&arena, &target, DT);
+            }
+            for _ in TELL..BITE_END {
+                monster.advance(&arena, &sideways, DT);
+            }
+            let expected_distance = if broken { 1.10 } else { 1.80 };
+            assert!((monster.position().z - expected_distance).abs() < 0.002);
+            let expected_recovery = if broken { 78 } else { 60 };
+            for _ in 0..expected_recovery {
+                monster.advance(&arena, &sideways, DT);
+                assert_eq!(monster.phase(0.5), MonsterPhase::Recovery);
+            }
+            monster.advance(&arena, &sideways, DT);
+            assert_eq!(monster.phase(0.5), MonsterPhase::Approach);
+        }
     }
 }

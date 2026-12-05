@@ -412,4 +412,69 @@ mod tests {
         );
         assert_eq!(test.state::<HunterState>().position, START_POSITION);
     }
+
+    #[test]
+    fn reset_restores_a_staggered_monsters_leg_hit_history_and_every_pose() {
+        use crate::monster::{MONSTER_HP, MonsterPhase, Part, RIGHT_FORELEG_HP};
+
+        let mut test = TestApp::new();
+        test.app
+            .world_mut()
+            .resource_mut::<Monster>()
+            .hurt(Part::RightForeleg, RIGHT_FORELEG_HP);
+        test.frame(5);
+        let broken = test.state::<Monster>();
+        let fresh = Monster::default();
+        assert!(broken.foreleg_broken());
+        assert_eq!(broken.phase(1.0), MonsterPhase::Stagger);
+        assert_ne!(
+            broken.part_local(Part::RightForeleg, 1.0),
+            fresh.part_local(Part::RightForeleg, 1.0)
+        );
+        test.key(KeyCode::KeyR, ButtonState::Pressed);
+        test.frame(1);
+        let reset = test.state::<Monster>();
+        assert_eq!(reset.hp, MONSTER_HP);
+        assert_eq!(reset.foreleg_hp, RIGHT_FORELEG_HP);
+        assert_eq!(reset.last_impact, None);
+        assert_eq!(reset.phase(1.0), MonsterPhase::Waiting);
+        for part in Part::CONTACT_ORDER {
+            assert!(!reset.flashing(part));
+            for alpha in [0.0, 0.5, 1.0] {
+                assert_eq!(
+                    reset.volume(part).transform_at(alpha),
+                    fresh.volume(part).transform_at(alpha)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn reset_cancels_an_open_bite_window_and_restores_the_initial_stance() {
+        let mut test = TestApp::new();
+        test.app.world_mut().resource_mut::<HunterState>().position = Vec3::Z * 3.0;
+        test.app
+            .world_mut()
+            .resource_mut::<Monster>()
+            .place_for_drill(Vec3::ZERO, std::f32::consts::PI, 0);
+        for steps in [10, 10, 10, 7] {
+            test.frame(steps);
+        }
+        assert_eq!(
+            test.state::<Monster>().phase(0.5),
+            crate::monster::MonsterPhase::Bite
+        );
+        test.key(KeyCode::KeyR, ButtonState::Pressed);
+        test.frame(1);
+        assert_eq!(
+            test.state::<Monster>().phase(0.5),
+            crate::monster::MonsterPhase::Waiting
+        );
+        assert_eq!(
+            test.state::<Monster>().position(),
+            Monster::default().position()
+        );
+        assert_eq!(test.state::<Combat>().hp, crate::combat::HUNTER_HP);
+        assert_eq!(test.state::<HunterState>().position, START_POSITION);
+    }
 }
