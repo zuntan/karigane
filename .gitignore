@@ -1,0 +1,7 @@
+/target/
+/.codex/
+/.agents/
+/.aws/
+.env
+.env.*
+!.env.example
