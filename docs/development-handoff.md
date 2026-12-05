@@ -101,3 +101,7 @@
 床・2mグリッド・照明・カメラ・狩人と魔物の仮形状を表示します。`cargo build --locked --offline -j 8`、`cargo fmt --check`、`cargo clippy --locked --offline -j 8 -- -D warnings` に成功。実機のRadeon RX 550／Vulkanで `--smoke-test` を実行し、180フレーム後の画像保存と終了コード0を確認しました。表示画像は `docs/images/combat-startup.png`。
 
 通常起動は `cd prototypes/combat && cargo run --locked`。Escで終了する処理を実装していますが、人によるキー・閉じるボタンの操作確認はまだです。移動・衝突・戦闘は未実装。机の①カードに確認済みの項目を反映しました。
+
+## ①環境・起動の完了（2026-12-05）
+
+ユーザーが通常起動の3D画面を目視し、終了を確認しました。実行プロセスの終了コード0も確認済み。机の①カードを完了へ変更してリアクション「✔」を付与し、保存しました。以前の手動操作の確認待ちは解消しています。次は②移動・カメラです。
