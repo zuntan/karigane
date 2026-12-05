@@ -93,3 +93,11 @@
 `cargo info bevy@0.20.1` が成功。Bevy 0.20.1の必要Rustは1.97.1で、更新後の環境は条件を満たします。以前検討したBevy 0.19.1から0.20.1へ計画を更新。取得済みなのはクレート情報とトップレベルのクレートであり、依存一式の取得・Cargoプロジェクト作成・ビルド・ゲーム起動はまだです。
 
 机の保存先：`docs/karigane-desk-2026-12-05.tabletop`。
+
+## 試作ディレクトリ・ブランチと最初の起動確認（2026-12-05）
+
+ディレクトリとブランチを併用する方針に合意。`feat/combat-prototype` を作成し、`prototypes/combat/` に独立したCargoプロジェクトを配置しました。Rust 1.100.1は試作内のrust-toolchain.toml、Bevy 0.20.1はCargo.tomlとCargo.lockで固定。動く区切りごとにmainへ取り込む方針です。
+
+床・2mグリッド・照明・カメラ・狩人と魔物の仮形状を表示します。`cargo build --locked --offline -j 8`、`cargo fmt --check`、`cargo clippy --locked --offline -j 8 -- -D warnings` に成功。実機のRadeon RX 550／Vulkanで `--smoke-test` を実行し、180フレーム後の画像保存と終了コード0を確認しました。表示画像は `docs/images/combat-startup.png`。
+
+通常起動は `cd prototypes/combat && cargo run --locked`。Escで終了する処理を実装していますが、人によるキー・閉じるボタンの操作確認はまだです。移動・衝突・戦闘は未実装。机の①カードに確認済みの項目を反映しました。
